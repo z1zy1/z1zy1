@@ -1,0 +1,19 @@
+{
+  "protocol_id": "a0_semantic_grid_20261214",
+  "baseline_commit": "b3ac0be5462073a0c203515a9765cf7c2190a984",
+  "model_identity": "paper A0 / dense_local / archive A2",
+  "grid": [14, 14],
+  "boundary": "a0-floor-half-open-v1",
+  "dataset_order": ["second_cc", "levir_mci"],
+  "groups": ["00", "10", "01", "11"],
+  "seed_order": [1111, 2222, 3333],
+  "primary": "test CIDEr(11) minus CIDEr(00) within dataset and seed",
+  "selection": "ten validation steps, equally weighted log ratios, earlier step on exact tie",
+  "ranking": "validation CIDEr rounded with ROUND_HALF_UP at 3 decimals, unrounded SPICE, registered group order",
+  "validation_strata_sha256": "6500f38e32fefa7343fba1eccd1babab921c7ce6ffaa64d41299e30509eb0212",
+  "reference_judgment": "Register and hash per-ID, per-type reference adjudication before viewing new predictions. Explicit change without opposing statement is eligible. Retain ambiguous, pending, wrong class and wrong direction, and store source text with cases.",
+  "false_alarm_rule": "Clearly claims change where all five references match the fixed no-change template. Retain unknown and compare only jointly determined pairs.",
+  "sensitivity_rule": "Keep the full split as primary. Reuse full-corpus CIDEr document frequencies and verify full aggregation before computing sensitivity. SECOND parent groups come from the SHA-256-registered delivery index.",
+  "technical_trial": "650 TRAIN updates for each group with seed 1111 on both datasets, full VAL once, require tail batch and at least 100 finite updates after warmup, exact validation RNG restoration, common start and full validation IDs.",
+  "stop": "The development stage ends with CPU and static input acceptance. Separate authorization is required for real checkpoint replays, GPU trial, formal training and test."
+}

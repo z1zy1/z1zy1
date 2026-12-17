@@ -751,7 +751,7 @@ class RCCDataset(Dataset):
                 self.IGNORE if m == 0 else tid
                 for tid, m in zip(seq.squeeze(0).tolist(), mask.squeeze(0).tolist())
             ][1:] + [self.IGNORE]
-            labels_with_ignore = np.array(labels_with_ignore_tolish)
+            labels_with_ignore = np.array(labels_with_ignore_tolish, dtype=seq.dtype if self.lsce else None)
             labels_with_ignore = np.expand_dims(labels_with_ignore, 0)
         else:
             labels_with_ignore = np.zeros_like(seq)

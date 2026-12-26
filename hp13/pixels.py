@@ -1,5 +1,6 @@
 """Map parsing, independent count audit and phase-bound projected inputs."""
 import io
+from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image
@@ -77,10 +78,26 @@ def project(key, ids, valid):
 def checked_bytes(root, entry, phase, sample):
     require(entry['phase'] == phase and entry['id'] == sample, 'phase or ID')
     p = root / entry['file']
-    require(p.resolve(strict=True) == p and root in p.parents and p.is_file(), 'root')
+    require(not Path(entry['file']).is_absolute() and p.resolve(strict=True) == p and
+            root in p.parents and p.is_file() and p.stat().st_nlink==1, 'root or shared inode')
     raw = p.read_bytes()
     require(len(raw) == entry['bytes'] and sha(raw) == entry['sha256'], 'input identity')
     return raw
+
+
+def _map(ds,raw):
+    allowed = {'S':('RGB',),'C':('L',),'M':('L','RGB')}
+    with Image.open(raw) as im:
+        require(im.format=='PNG' and im.size==(256,256) and im.mode in allowed[ds] and
+                getattr(im,'n_frames',1)==1 and 'transparency' not in im.info, 'map encoding')
+        return np.asarray(im)
+
+
+def _paths(root,entries):
+    paths = [(root / entry['file']).resolve(strict=True) for entry in entries.values()]
+    require(all(root in p.parents for p in paths),'outside root')
+    require(len({(p.stat().st_dev,p.stat().st_ino) for p in paths})==len(entries),
+            'aliased phases')
 
 
 def read_pair(key, root, row):
@@ -89,29 +106,47 @@ def read_pair(key, root, row):
     phases = ['A','B'] + (['semA','semB'] if key.ds == 'S' else ['diff'])
     require(set(entries) == set(phases) and len({v['file'] for v in entries.values()}) == len(phases),
             'duplicate or missing path')
+    _paths(root,entries)
     parts = [io.BytesIO(checked_bytes(root,entries[p],p,name)) for p in phases]
     features = [np.load(x,allow_pickle=False) for x in parts[:2]]
     for t in features:
         require(t.dtype == np.float32 and t.shape == (1024,14,14) and np.isfinite(t).all(), 'cache')
-    maps = []
-    for x in parts[2:]:
-        with Image.open(x) as im:
-            require(im.format == 'PNG' and im.size == (256,256), 'map encoding')
-            maps.append(np.asarray(im))
+    maps = [_map(key.ds,x) for x in parts[2:]]
     ids = parse(key.ds,*maps)
     return features,ids
 
 
-def audit_split(key, root, split, rows, ordered, identity):
+def _support(ds,split,support,expected):
+    if ds=='S' and split!='test':
+        if split=='train':
+            legal = {0}|{7*a+b for a in range(1,7) for b in range(1,7)}
+            trained = legal-{8,16,24,32,48}
+            require(all(set(np.flatnonzero(row))==trained for row in support),'S training slots')
+        else:
+            require((support.sum(1)==29).all(),'S validation slots')
+    require(digest(support.tolist())==digest(expected), 'quadrant slot identity')
+
+
+def map_summary(ids):
+    axis = np.arange(14)*256//14
+    def present(array):
+        return sorted(set(np.unique(array).tolist())-{0})
+    return [present(ids),present(ids[np.ix_(axis,axis)]),float(np.count_nonzero(ids))/ids.size]
+
+
+def audit_split(key, root, split, rows, ordered, identity, *, expected):
     require(len(ordered) == len(set(ordered)) == SIZES[key.ds][SPLITS.index(split)]
             and [r['id'] for r in rows] == ordered and digest(rows) == identity, 'ordered lock')
     empty = 0
     positive = []
+    diagnostics = {}
     support = np.zeros((4,WIDTH[key.ds]),bool)
     for i,row in enumerate(rows):
         require((row['ds'],row['split'],row['index']) == (key.ds,split,i), 'split')
         _,ids = read_pair(key,root,row)
         empty += int(not ids.any())
+        if split=='val':
+            diagnostics[row['id']] = map_summary(ids)
         if split=='train':
             axis = np.arange(14)*256//14
             # Historical Full uses native coverage, old NN samples the grid.
@@ -122,9 +157,10 @@ def audit_split(key, root, split, rows, ordered, identity):
         support |= (fine.reshape(14,2,14,2,-1).transpose(0,2,1,3,4).reshape(196,4,-1)>0).any(0)
     if key.ds == 'C':
         require(empty == (3883,754,1082)[SPLITS.index(split)], 'C zero count')
-    if key.ds == 'S' and split != 'test':
-        require((support.sum(1) == (32 if split=='train' else 29)).all(), 'S support')
+    _support(key.ds,split,support,expected)
     result = dict(empty=empty,support=support.tolist(),identity=identity)
+    if split=='val':
+        result['diagnostics'] = digest(diagnostics)
     if split=='train':
         inventory = [digest(r) for r in rows]
         result.update(positive=positive,inventory=inventory,

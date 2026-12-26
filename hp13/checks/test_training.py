@@ -30,7 +30,7 @@ class TrainingChecks(unittest.TestCase):
 
     def test_interval(self):
         for k in TRIAL:
-            for a,b in ((0,650),(640,651),(650,651)):
+            for a,b in ((0,650),(640,651),(650,651),(640,650)):
                 tr.interval(k,'trial',a,b)
             self.assertRaises(ValueError,tr.interval,k,'trial',0,651)
             self.assertRaises(ValueError,tr.interval,k,'compat',0,2)
@@ -40,6 +40,12 @@ class TrainingChecks(unittest.TestCase):
             self.assertRaises(ValueError,tr.interval,k,'formal',640,1640)
         self.assertRaises(ValueError,tr.interval,Key('C','NN',1111),'formal',0,1000)
         self.assertRaises(ValueError,tr.interval,FORMAL[-1],'trial',0,650)
+
+    def test_private_resume_needs_receipt(self):
+        # Stop at the permission predicate. No iterator, state load or update.
+        engine = NS(key=TRIAL[0],purpose='trial',permit=NS(run=NS()),loaded=True,parent='fixture')
+        with self.assertRaisesRegex(ValueError,'unapproved trial recovery'):
+            tr.Engine.segment(engine,640,650,None,None,None)
 
     def test_trial_overlap(self):
         rows = {u:dict(step=u,before='A',after='B',grad='G',adam='M',scheduler=u,

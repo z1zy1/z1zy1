@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from .. import dispatch, jobs, protocol, storage
 from ..design import FORMAL, HISTORY, TRIAL, SWITCH, Key, digest, canonical, sha
 from ..model import Model
+from . import fixtures as fx
 from .test_protocol import request, attach_freeze, H
 
 
@@ -49,10 +50,10 @@ class Interfaces(unittest.TestCase):
 
     def test_distinct_d04(self):
         first = {k.uid:digest(k.uid) for k in HISTORY}
-        trials = {k.uid:digest(k.uid) for k in TRIAL}
-        a = digest(protocol.signoff('candidate',first))
-        b = digest(protocol.signoff('authorize',first,a,trials,H))
-        r = dict(request(FORMAL[0],'formal'),history=first,trials=trials)
+        a = digest(protocol.signoff('candidate',first,common=fx.common()))
+        trials = fx.trials(a)
+        b = digest(protocol.signoff('authorize',first,a,trials,H,common=fx.common()))
+        r = dict(request(FORMAL[0],'formal'),history=first,trials=trials,common=fx.common())
         r['evidence'].update({'D04.candidate':a,'D04.formal':b,'E03':digest(trials),'E04':H})
         protocol.verify_decisions(r)
         r['evidence']['D04.formal'] = a
@@ -99,7 +100,7 @@ class Interfaces(unittest.TestCase):
         bill = dict(mode='running',billed=0,unsettled=1,human_seconds=10,
                     calendar_seconds=20,instance_seconds=5)
         inv = dict(inventory=H,allocated=700,retention='all',roles_exited=False)
-        r = dict(request='a',uid=FORMAL[0].uid,op='test',start=0,step=1000,seconds=1,cost=1,
+        r = dict(request='a',uid=FORMAL[0].uid,op='test',split='test',weight=H,start=0,step=1000,seconds=1,cost=1,
                  package=H,data=H,updates=0,pairs=0,physical_calls=1,attempt=1,decoded=27,status='failed')
         done = dict(r,attempt=2,decoded=1200,status='done',receipt=H)
         out = closeout([r,done],bill,inv)

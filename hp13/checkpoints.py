@@ -14,7 +14,7 @@ from torch import nn
 from models.transformer_decoder import PositionEncoding
 from .design import FORMAL, TRIAL, SEEDS, POINTS, WIDTH, SWITCH, digest, require, sha
 from .model import isolated
-from .training import BRANCH, fingerprint, parts, finite, strict_weights
+from .training import BRANCH, UNUSED, fingerprint, parts, finite, strict_weights
 
 # Table 12, ordered by seed. Digests only, no historical config or test payload.
 WEIGHTS = {
@@ -32,6 +32,18 @@ INITIAL = {
     'C': ('681ccd23f9d20880de9a09b99547d41e3602d9e40d6cd88982606b7c919a7955',
           '1be390613adf6b9be2b344f1288ff4458af3c8c002f741c97983eee3a2140654',
           '4039e70859d42e0ba221aa2a7613f75375d4cc872b6d24e7d073e07dc212af93')}
+# Canonical S15 formal binding.chain and C actual_model_config.json,
+# not the S15 local inspection copies or C requested config. Seed order SEEDS.
+BINDING = {
+    'S': ('4ea1864e5ca623d24419c8dd7767832b5dc10ccfb1297de66dc30fa4a240c5a6',
+          'fac316b1cb8615457e7e588c78394309b66f808303d0bb185e44b5a87e9d61d8',
+          'f1d155c44508cbd40703597fa622a73db1258052b4b6a557be03ac27444a006d'),
+    'C': ('09fafd69b491a46c11a56b3e37b5ca0df727170910cb58a9780d17a040514a72',
+          'e2c33652d93fbb35af52199438533a4ad8a10470420e060d4593f3ede6344191',
+          '48e8d63787ef5e3e53d159587e6826d43941b36086de71b634c1c631de4fc10a')}
+S_FORMAL_PLAN = ('f3fd01274af622f974b4116248a2f497ae317c403ff804bb8edc65141ddddc11',
+                 'a172fca2bd839a26857c193332eef5d3e28a4021f99b57aec2aecd2fe216d5dc',
+                 '5988b36c861d19c61f0e11101b625c7fbdfbf77a83da52920b530c0af62cfdf3')
 BUFFER = 'speaker.core.position_enc.pe'
 C_PROTOCOL = 'rsaca_paper_supplement_20261125'
 
@@ -62,6 +74,8 @@ def binding_check(key, binding):
                 and info['initial']==INITIAL['S'][SEEDS.index(key.seed)]
                 and all(info[k] for k in ('config','plan','environment','data','protocol')),
                 'S formal binding')
+        require(info['plan']==S_FORMAL_PLAN[SEEDS.index(key.seed)], 'S formal plan')
+        require(chain==BINDING['S'][SEEDS.index(key.seed)], 'S formal chain')
         return chain
     require(key.ds=='C','no replacement M')
     data,model,train = (binding[k] for k in ('data','model','train'))
@@ -76,6 +90,7 @@ def binding_check(key, binding):
             and model['semantic_fusion_gate_whole_adapter'] is True
             and model['semantic_fusion_global_token'] is True
             and model['semantic_fusion_global_token_mode']=='all_mean', 'C actual config')
+    require(digest(binding)==BINDING['C'][SEEDS.index(key.seed)], 'C actual digest')
     return digest(binding)
 
 
@@ -118,11 +133,45 @@ def match_registration(expected, live):
         require(digest(expected[name])==digest(live[name]),'initial tensor '+name)
 
 
+def c04_digest(reg):
+    """The full C04 receipt keeps both observations. Compare only stable fields."""
+    rng = reg['construction_rng']
+    require(set(rng)=={'before','after'} and rng['before']==rng['after']
+            and set(rng['before'])=={'python','numpy','cpu','cuda'}, 'constructor streams')
+    return digest({k:v for k,v in reg.items() if k!='construction_rng'})
+
+
+def provenance(model, full, common, extra, source):
+    """One row per registered name in state order and a separate Adam order."""
+    match_registration(model.common_manifest, common)
+    require(list(model.common_manifest)==list(common), 'common order')
+    order = [n for n,_ in model.named_parameters()]
+    require(order==[n for n,t in full.items() if not t['buffer']]
+            and UNUSED.issubset(order), 'parameter order')
+    origins = {}
+    for name in full:
+        if name.startswith(BRANCH):
+            layer = name[len(BRANCH):]
+            origin = {'stem.weight':'haar7001','blocks.0.conv.weight':'xavier7002',
+                      'blocks.1.conv.weight':'xavier7003','out.weight':'zero'}.get(layer,'norm7000')
+        elif name.startswith('detector.'):
+            origin = model.origins[name[len('detector.'):]]
+        else:
+            origin = 'decoder'
+        origins[name] = origin
+    return dict(state_order=list(full), optimizer_order=order, unused=sorted(UNUSED),
+                common={k:v for k,v in common.items() if not v['buffer']},
+                buffers={BUFFER:common[BUFFER]}, branch=extra, origins=origins,
+                offsets=dict(public=1001,decoder=2001,template=3001,detector=4001,
+                             speaker=5001,branch=[7000,7001,7002,7003] if extra else []),
+                source=source, seed=model.key.seed, switches=list(SWITCH[model.key.arm]))
+
+
 def check_initial(model, payload):
     """Match S15 or C NN common weights. A source branch never attaches to P/NN/G."""
     key = model.key.check(SWITCH[model.key.arm])
     initial = payload['initial']
-    binding_check(key,payload['binding'])
+    binding = binding_check(key,payload['binding'])
     require(initial['seed']==key.seed and
             historical_digest(initial)==INITIAL[key.ds][SEEDS.index(key.seed)], 'initial identity')
     full = registration(model)
@@ -147,7 +196,10 @@ def check_initial(model, payload):
             original = {k[len(current):]:{field:t[field] for field in ('shape','dtype','sha256')}
                         for k,t in common.items() if k.startswith(current) and k!=BUFFER}
             match_registration(initial[old],original)
+    manifest = provenance(model,full,common,extra,source)
     return dict(uid=key.uid,common=digest(common),extra=digest(extra),source=digest(source),
+                historical_binding=binding, formal_plan=payload['binding'].get('plan'),
+                manifest=manifest, construction_rng=model.construction_rng,
                 buffer=common[BUFFER]['sha256'],registration=digest([key.uid,full]),
                 initial=historical_digest(initial))
 

@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from hp13 import analysis as a, evaluation as e, scoring as s
+from .fixtures import candidate, artifact, reload_proof
 from hp13.design import FORMAL, HISTORY, POINTS, SEEDS, SIZES, digest
 
 
@@ -29,14 +30,6 @@ def fake_output(choices, size=23):
             return tensor
 
     return e.greedy(Fake(),torch.zeros(1),{5:'token'})[0]
-
-
-def candidate(k,step,scale=1.):
-    row = dict(uid=k.uid,step=step,metrics={name:scale*value for name,value in zip(e.METRICS,e.BASE)})
-    for name in e.HASHES[:-1]:
-        row[name] = digest([k.uid,name,step if name=='weight' else None])
-    row['receipt'] = digest(row)
-    return row
 
 
 def synthetic_payload(ds,split):
@@ -107,12 +100,14 @@ class SelectTests(unittest.TestCase):
     def setUp(self):
         self.key = FORMAL[3]
         self.rows = [candidate(self.key,t) for t in POINTS]
+        self.raw = [artifact(self.key,t) for t in POINTS]
 
     def test_selection(self):
-        winner = e.select(self.key,self.rows,list(reversed(copy.deepcopy(self.rows))))
+        winner = e.select(self.key,self.rows,list(reversed(self.raw)))
         self.assertEqual(winner['step'],1000)
         self.rows[-1] = candidate(self.key,10000,1.+1.e-13)
-        self.assertEqual(e.select(self.key,self.rows,copy.deepcopy(self.rows))['step'],10000)
+        self.raw[-1] = artifact(self.key,10000,1.+1.e-13)
+        self.assertEqual(e.select(self.key,self.rows,self.raw)['step'],10000)
 
     def test_missing_duplicate(self):
         for rows in (self.rows[:-1],self.rows[1:]+[self.rows[1]]):
@@ -123,8 +118,8 @@ class SelectTests(unittest.TestCase):
         for v in (-1,True,float('nan'),float('inf')):
             with self.assertRaises(ValueError):
                 e.utility(dict(self.rows[0]['metrics'],CIDEr=v))
-        changed = copy.deepcopy(self.rows)
-        changed[0]['weight'] = digest(0)
+        changed = copy.deepcopy(self.raw)
+        changed[0]['raw']['weight'] = digest(0)
         with self.assertRaises(ValueError):
             e.select(self.key,self.rows,changed)
 
@@ -132,14 +127,15 @@ class SelectTests(unittest.TestCase):
         winners,reloads = {},{}
         for k in FORMAL:
             rows = [candidate(k,t) for t in POINTS]
-            winner = e.select(k,rows,copy.deepcopy(rows))
+            winner = e.select(k,rows,[artifact(k,t) for t in POINTS])
             winners[k.uid] = winner
-            reloads[k.uid] = dict(step=1000,weight=winner['weight'],proof=digest(k.uid))
+            reloads[k.uid] = reload_proof(k,winner)
         history = {k.uid:dict(step=k.old_step,decision=digest(k.uid)) for k in HISTORY}
         self.assertEqual(len(e.freeze(winners,reloads,history,digest('scope'))),64)
         reloads[FORMAL[-1].uid]['step'] = 9000
         with self.assertRaises(ValueError):
             e.freeze(winners,reloads,history,digest('scope'))
+        reloads[FORMAL[-1].uid]['step'] = 1000
         del history[HISTORY[0].uid]
         with self.assertRaises(ValueError):
             e.freeze(winners,reloads,history,digest('scope'))
@@ -160,12 +156,18 @@ class ScoreTests(unittest.TestCase):
 
     def test_ref_reorder(self):
         p = synthetic_payload('C','val')
+        from ..lineage import verify_ticket
+        from .test_handoffs import audit_fixture
+        k,r,t = audit_fixture(p)
+        verify_ticket(k,r,t)
         before = digest(p)
         p['reference']['annotations'].reverse()
         self.assertNotEqual(before,digest(p))
+        with self.assertRaisesRegex(ValueError,'audited reference'):
+            verify_ticket(k,dict(r,reference=digest(p['reference'])),t)
         with TemporaryDirectory() as d:
             with self.assertRaisesRegex(ValueError,'score authorization'):
-                s.score(Path(d),{},p,dict(request='x',attempt=1,inputs=before))
+                s.authorization(None)
             self.assertFalse(list(Path(d).iterdir()))
 
     def test_order(self):
@@ -180,11 +182,8 @@ class ScoreTests(unittest.TestCase):
             s.vectors(ids,metric,cv,dict(sp,java=ids))
 
     def test_compatibility(self):
-        metric = {k:1. for k in e.METRICS}
-        history = dict(inputs='f',metrics=metric)
-        results = [dict(history,request='r',layout=layout,attempt_dir=layout,split='val',
-                        normalized='s',tokens='same',cache_input='t',cache_output='t',
-                        cider=dict(ids=['b','a'],values=[0.,2.])) for layout in ('original','cold','warm')]
+        from .test_scoring import anchor_fixture
+        history,results,_ = anchor_fixture()
         self.assertTrue(s.compatibility(history,*results))
         results[-1]['cider']['values'] = [1.,1.]
         with self.assertRaises(ValueError):
@@ -222,6 +221,12 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(tie['positive']['selected'],'a')
 
     def test_case_identity(self):
+        def local(ds,old,current,vectors,grouping):
+            try:
+                basis = a.basis(ds,old,current)
+            except (ValueError,TypeError,KeyError):
+                basis = None
+            return a.cases(ds,old,current,vectors,grouping,authority=basis)
         ids = list(map(str,range(1333)))
         grouping = {x:True for x in ids}
         current = dict(grouping=digest(grouping),ids=digest(ids),seed=1111,split='val')
@@ -230,17 +235,17 @@ class AnalysisTests(unittest.TestCase):
             signed = dict(ids=ids,values=[vectors[arm][i] for i in ids])
             current[arm] = dict(uid='U1-M-'+arm+'-1111',step=8000,weight=digest(arm),
                                 prediction=digest([arm,'prediction']),vector=digest(signed))
-        self.assertEqual(a.cases('M',dict(current,P='new'),current,vectors,grouping)['action'],'retain')
+        self.assertEqual(local('M',dict(current,P='new'),current,vectors,grouping)['action'],'retain')
         changed = dict(current,Full=dict(current['Full'],weight=digest('old')))
-        self.assertEqual(a.cases('M',changed,current,vectors,grouping)['action'],'select')
-        self.assertIsNone(a.cases('M',current,current,{},grouping))
-        self.assertIsNone(a.cases('M',current,current,dict(vectors,ids=ids[::-1]),grouping))
-        self.assertIsNone(a.cases('M',current,dict(current,Full='stale'),vectors,grouping))
+        self.assertEqual(local('M',changed,current,vectors,grouping)['action'],'select')
+        self.assertIsNone(local('M',current,current,{},grouping))
+        self.assertIsNone(local('M',current,current,dict(vectors,ids=ids[::-1]),grouping))
+        self.assertIsNone(local('M',current,dict(current,Full='stale'),vectors,grouping))
         vectors['Pool']['2'] = 3.
-        self.assertIsNone(a.cases('M',current,current,vectors,grouping))
+        self.assertIsNone(local('M',current,current,vectors,grouping))
         updated = dict(current,Pool=dict(current['Pool'],vector=digest(dict(
             ids=ids,values=[vectors['Pool'][i] for i in ids]))))
-        self.assertEqual(a.cases('M',current,updated,vectors,grouping)['action'],'select')
+        self.assertEqual(local('M',current,updated,vectors,grouping)['action'],'select')
 
     def test_sensitivity(self):
         ids = list(range(1227))

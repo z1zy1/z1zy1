@@ -12,6 +12,7 @@ import inspect
 import json
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -66,6 +67,11 @@ def validate(payload):
     require([x['image_id'] for x in pred]==ids==[x['id'] for x in refs['images']], 'prediction order')
     require(all(set(x)=={'image_id','caption'} and type(x['caption']) is str for x in pred),
             'model-free predictions')
+    return reference_view(ds,split,ids,refs)
+
+
+def reference_view(ds,split,ids,refs):
+    require([x['id'] for x in refs['images']]==ids,'reference order')
     require(set(refs)<={'images','annotations','info','licenses','type'} and
             all(set(x)<={'id','file_name','filename'} for x in refs['images']), 'references only')
     rows = refs['annotations']
@@ -84,37 +90,107 @@ def vectors(ids,metrics,cider,spice):
     require(cider['ids']==ids and len(vals)==len(set(ids))==len(ids) and
             all(map(number,vals)) and abs(math.fsum(vals)/len(ids)-metrics['CIDEr'])<=1.e-7,
             'CIDEr order or mean')
+    return _spice(ids,metrics,spice)
+
+
+def _spice(ids,metrics,spice):
     order = sorted(ids)
     require(spice['input']==order==spice['output']==sorted(spice['java']), 'SPICE order')
     raw = spice['values']
     require(len(raw)==len(spice['mapped'])==len(ids) and all(map(number,raw)), 'Java results')
     by_id = dict(zip(spice['java'],raw))
-    require(spice['mapped']==[by_id[x] for x in order] and
+    require(all(map(number,spice['mapped'])) and spice['mapped']==[by_id[x] for x in order] and
             abs(math.fsum(raw)/len(ids)-metrics['SPICE'])<=1.e-7, 'SPICE mapping')
     return [by_id[x] for x in ids]
 
 
+def _hash(value):
+    return isinstance(value,str) and len(value)==64 and all(x in '0123456789abcdef' for x in value)
+
+
+def _actual(runtime):
+    require(set(runtime)=={'python','version','encoding','java','modules','libraries'} and
+            all(type(runtime[k]) is str and runtime[k] for k in ('python','version','encoding','java')),
+            'runtime fields')
+    for field in ('modules','libraries'):
+        records = runtime[field]
+        require(isinstance(records,dict) and records and
+                all(type(path) is str and path and _hash(value) for path,value in records.items()),
+                'actual '+field)
+    return digest(runtime)
+
+
+def approved(ds,deps,proof,lock):
+    """Consume the *approved E02 proof*, separately from the generation environment."""
+    require(isinstance(proof,dict) and proof.get('ds')==ds and digest(proof)==lock and
+            proof.get('version')=='HP13-E02.2','E02 authorization')
+    require(proof['dependencies']==digest(deps) and
+            proof['normalized']==deps['normalized']==digest(normalize(deps['package'])) and
+            proof['raw']==digest(deps['package']), 'E02 dependency substitution')
+    require(all(_hash(proof.get(k)) for k in ('old','difference','original','cold','warm','opened')) and
+            len({proof[k] for k in ('original','cold','warm')})==3 and
+            _actual(proof['runtime'])==proof['observed'], 'E02 runtime evidence')
+    return proof['runtime']
+
+
+def historical(ds,history):
+    """Reject incomplete E02 anchors before launching any layout."""
+    require(ds in SIZES and history['ds']==ds and history['split']=='val' and history['environment'] and
+            isinstance(history['environment'],dict) and history['environment'].get('modules') and
+            _hash(history['source']) and _hash(history['inputs']), 'historical environment')
+    require(set(history['metrics'])==set(METRICS) and all(map(number,history['metrics'].values())),
+            'historical scores')
+
+
 def compatibility(history,original,cold,warm):
-    """E02 uses actual pre-registered VAL text. No historic vector is inferred."""
+    """Issue a review candidate. External E02 authorization covers differences as well."""
     current = [original,cold,warm]
+    ds = original['ds']
+    historical(ds,history)
     require([r['layout'] for r in current]==['original','cold','warm'] and
-            all(r['split']=='val' and r['inputs']==history['inputs'] for r in current), 'old VAL')
+            all(r['ds']==ds and r['split']=='val' and r['inputs']==history['inputs']
+                and r['request']==original['request']
+                and r['environment']['cwd']==r['attempt_dir'] for r in current), 'old VAL')
+    require(all(r['opened_binaries'] and digest(r['opened_binaries'])==r['opened']
+                and all(map(_hash,r['opened_binaries'].values())) for r in current),
+            'binary inventory')
     require(len({r['attempt_dir'] for r in current})==3 and
-            len({r['tokens'] for r in current})==len({r['normalized'] for r in current})==1,
-            'isolation or tokenizer')
-    require(cold['request']==warm['request'] and warm['cache_input']==cold['cache_output'],
-            'warm provenance')
-    for left,right in combinations([history]+current,2):
+            all(_hash(original[k]) and len({r[k] for r in current})==1
+                for k in ('tokens','normalized','raw','dependencies','opened')), 'isolation or tokenizer')
+    require(original['cache_input']==cold['cache_input']==digest({}) and
+            warm['cache_input']==cold['cache_output']!=digest({}), 'warm provenance')
+    runtime = original['runtime']
+    require(all(_actual(r['runtime'])==_actual(runtime) for r in current),'actual libraries drift')
+    ids = original['cider']['ids']
+    available = []
+    for r in [history]+current:
+        require(set(r['metrics'])==set(METRICS),'five scores')
+        item = {}
+        if 'cider' in r or r is not history:
+            cv = r['cider']
+            require(cv['ids']==ids and len(cv['values'])==len(ids) and all(map(number,cv['values']))
+                    and abs(math.fsum(cv['values'])/len(ids)-r['metrics']['CIDEr'])<=1.e-7,
+                    'CIDEr history')
+            item['CIDEr'] = cv['values']
+        if 'spice' in r or r is not history:
+            result = _spice(ids,r['metrics'],r['spice'])
+            require(r['spice'].get('original_order',result)==result,'SPICE ID mapping')
+            item['SPICE'] = result
+        available.append(item)
+    for (left,lv),(right,rv) in combinations(zip([history]+current,available),2):
         for k in METRICS:
             a,b = left['metrics'][k],right['metrics'][k]
             require(number(a) and number(b) and abs(a-b)<=1.e-7,'metric mismatch '+k)
-        if left is history and 'cider' not in left:
-            continue
-        a,b = left['cider'],right['cider']
-        require(a['ids']==b['ids'] and len(a['values'])==len(b['values'])==len(a['ids']) and
-                all(number(x) and number(y) and abs(x-y)<=1.e-7
-                    for x,y in zip(a['values'],b['values'])), 'vector drift')
-    return digest([history]+current)
+        for name in lv.keys() & rv.keys():
+            require(all(abs(x-y)<=1.e-7 for x,y in zip(lv[name],rv[name])),name+' vector drift')
+    old = history['environment']
+    changes = {k:[old.get(k),runtime.get(k)] for k in set(old)|set(runtime)
+               if k not in old or k not in runtime or old[k]!=runtime[k]}
+    return dict(version='HP13-E02.2',ds=ds,raw=original['raw'],normalized=original['normalized'],
+                dependencies=original['dependencies'],old=digest(history),difference=digest(changes),
+                opened=original['opened'],
+                runtime=runtime,observed=_actual(runtime),original=digest(original),
+                cold=digest(cold),warm=digest(warm))
 
 
 def _receiver():
@@ -148,7 +224,50 @@ def _receiver():
     import eval_utils_spot as entry
 
     java = subprocess.run(['java','-version'],check=True,capture_output=True,text=True)
-    check(java.stderr.strip().endswith(params['java_version'].strip()))
+    version = java.stderr.strip().splitlines()
+    if version and version[0].startswith('Picked up JAVA_TOOL_OPTIONS:'):
+        version.pop(0)
+    version = chr(10).join(version)
+    check(version==params['java_version'].strip())
+
+    def observe(final):
+        # Normalize only the request-local replica root. Include Python source,
+        # binary extensions and every file-backed shared library in this process.
+        modules,libraries = {},{}
+        files = {}
+        def add(table,path):
+            path = Path(path).resolve(strict=True)
+            name = '@static/'+path.relative_to(static).as_posix() if static in path.parents else str(path)
+            if name not in files:
+                h = hashlib.sha256()
+                with path.open('rb') as stream:
+                    for data in iter(lambda:stream.read(1<<20),b''):
+                        h.update(data)
+                files[name] = h.hexdigest()
+            table[name] = files[name]
+
+        for name,m in list(sys.modules.items()):
+            path = getattr(m,'__file__',None)
+            if path and Path(path).is_absolute():
+                if name.startswith(('pycocoevalcap','pycocotools','eval_utils_spot')):
+                    check(static in Path(path).resolve().parents)
+                add(modules,path)
+        for line in Path('/proc/self/maps').read_text().splitlines():
+            row = line.split(None,5)
+            if len(row)==6 and row[5].startswith('/') and '.so' in row[5]:
+                add(libraries,row[5])
+        actual = dict(python=sys.executable,version=sys.version,encoding=locale.getpreferredencoding(False),
+                      java=version,modules=modules,libraries=libraries)
+        pinned = params['runtime']
+        if pinned is not None:
+            for k,v in actual.items():
+                if not final and isinstance(v,dict):
+                    check(v.items()<=pinned[k].items())
+                else:
+                    check(v==pinned[k])
+        return actual
+
+    observe(False)
     if params['layout']!='original':
         # Retain the genuine PTB method and JAR. Only remap the temporary
         # filename and pass its absolute path to Java. No shared-root writes.
@@ -213,7 +332,7 @@ def _receiver():
     env = dict(python=sys.executable,version=sys.version,encoding=locale.getpreferredencoding(False),
                java=java.stderr,modules=modules,libraries=libs,cwd=str(Path.cwd()))
     result = dict(metrics={k:float(scores[k]) for k in params['metrics']},cider=cc[0],
-                  spice=ss[0],environment=env,
+                  spice=ss[0],environment=env,runtime=observe(True),
                   tokens=hashlib.sha256(json.dumps(events,separators=(',',':')).encode()).hexdigest())
     with open('out/result.json','x') as stream:
         json.dump(result,stream,allow_nan=False)
@@ -229,16 +348,22 @@ def _put(p,obj):
         out.write(canonical(obj))
 
 
-def score(work, deps, payload, binding, *, run=None):
-    """One physical attempt. The dispatcher owns unique request and retry state."""
+def authorization(run):
     from .protocol import Run
     require(type(run) is Run and run.active, 'score authorization')
     run.guard()
+
+
+def score(work, deps, payload, binding, *, run=None):
+    """One physical attempt. The dispatcher owns unique request and retry state."""
+    authorization(run)
     req = run.req
     require(req['op'] in ('anchor','valscore','trialscore','testscore') and
             req['role']=='score' and req['split']==payload['split'] and run.key.ds==payload['ds']
             and req['request']==binding['request'] and req['attempt']==binding['attempt'],
             'score grant')
+    pinned = None if req['op']=='anchor' else approved(
+        run.key.ds,deps,binding['e02'],req['evidence']['E02'])
     work = _safe(Path(work))
     require(not any(work.iterdir()) and binding['request'] and binding['attempt'], 'attempt')
     require(binding['inputs']==digest(payload) and binding['dependencies']==digest(deps), 'binding')
@@ -275,7 +400,7 @@ def score(work, deps, payload, binding, *, run=None):
         cold = binding['cold']
         src = _safe(Path(cold['cache']))
         require(cold['request']==binding['request'] and cold['inputs']==binding['inputs']
-                and src==run.work/'cold/cache', 'wrong cold request')
+                and src==run.layout_paths['cold']/'cache', 'wrong cold request')
         files = _tree(src)
         require(set(files)=={'data.mdb','lock.mdb'} and digest(files)==cold['sha256'], 'cold cache')
     run.guard()
@@ -302,7 +427,7 @@ def score(work, deps, payload, binding, *, run=None):
         require(_tree(work/'cache')==files,'cache copy')
     before = digest(_tree(dynamic/'cache'))
     spec = dict(layout=layout,cwd=str(work),static=str(static),metrics=METRICS,
-                java_version=package['java_version'])
+                java_version=package['java_version'],runtime=pinned)
     for k in ('ids','reference','prediction','spec'):
         path = work/(k+'.json')
         _put(path,spec if k=='spec' else payload[k])
@@ -327,20 +452,40 @@ def score(work, deps, payload, binding, *, run=None):
     audit = (work/'opens').read_text()
     require('DENIED' not in audit and 'OPEN ' in audit and audit.rstrip().endswith('EXIT 0'),
             'write audit')
+    binaries = {}
     for event in audit.splitlines():
         if event.startswith('OPEN '):
             _,_,op,path = event.split(' ',3)
+            if (op=='R' and re.search(r'[.](?:so(?:[.][0-9]+)*|jar)$',path)
+                    and Path(path).is_file()):
+                # A guard may also report failed optional probes. Only files
+                # in read-only runtime roots count as opened binaries.
+                f = Path(path).resolve(strict=True)
+                require(f.is_file() and any(f==r or r in f.parents for r in roots),
+                        'unexpected binary')
+                name = '@static/'+f.relative_to(static).as_posix() if static in f.parents else str(f)
+                if name not in binaries:
+                    binaries[name] = _file(f)
             if op=='W' and not path.startswith('/proc/') and path!='/dev/null':
                 require(any(root in Path(path).parents for root in writable),'unexpected write')
+    require(binaries and (pinned is None or digest(binaries)==binding['e02']['opened']),
+            'opened runtime differs from E02')
     current = _tree(static)
     if layout=='original':
         current = {k:v for k,v in current.items() if not k.startswith('pycocoevalcap/spice/cache/')}
     require(current==expected and _tree(Path(deps['static']))==expected, 'static write')
     out = json.loads((work/'out/result.json').read_bytes())
+    require(out['environment']['cwd']==str(work) and
+            (pinned is None or _actual(out['runtime'])==_actual(pinned)), 'actual E02 runtime')
     out['spice']['original_order'] = vectors(payload['ids'],out['metrics'],out['cider'],out['spice'])
     for name in ('ids','reference','prediction'):
         require((work/(name+'.json')).read_bytes()==canonical(payload[name]), 'input drift')
-    return dict(out,inputs=binding['inputs'],request=binding['request'],attempt=binding['attempt'],
+    return dict(out,ds=payload['ds'],inputs=binding['inputs'],request=binding['request'],
+                opened=digest(binaries),opened_binaries=binaries,
+                uid=req['uid'],step=req['step'],weight=req.get('weight'),ids=digest(payload['ids']),
+                prediction=digest(payload['prediction']),reference=digest(payload['reference']),
+                generation=binding.get('generation'),
+                attempt=binding['attempt'],e02=req['evidence'].get('E02'),
                 attempt_dir=str(work),split=payload['split'],layout=layout,cache_input=before,
                 cache_output=digest(_tree(dynamic/'cache')),raw=digest(deps['package']),
                 normalized=digest(package),access=_file(work/'opens'),dependencies=digest(deps))

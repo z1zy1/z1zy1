@@ -1,5 +1,7 @@
 """Synthetic state dictionaries only. Never deserialize a checkpoint."""
 from types import SimpleNamespace as NS
+from unittest.mock import patch
+import copy
 import unittest
 
 import torch
@@ -7,10 +9,53 @@ from torch import nn
 
 from hp13 import checkpoints as ck
 from hp13.design import Key, SWITCH
-from hp13.model import branch
+from hp13.model import Model, branch, construction_streams
 
 
 class CheckpointChecks(unittest.TestCase):
+    def test_formal_binding_and_registration(self):
+        # The only external dependencies replaced here are the trusted hashes.
+        # No historical metadata, file or model is read.
+        k = Key('S','Pool',1111)
+        rng = construction_streams()
+        model = Model(k,SWITCH[k.arm])
+        self.assertEqual(model.construction_rng,dict(before=rng,after=rng))
+        common = model.common_manifest
+        extra,source = ck.reference_branch(k)
+        initial = dict(seed=k.seed,dataset='second_cc',arm='hp',source=source,
+                       trainable_names=sorted([n for n in common if n!=ck.BUFFER]+list(extra)),
+                       common=common,extra=extra)
+        h = ck.historical_digest(initial)
+        info = dict(version='v15',identity=['HP13','second_cc','hp',49,'C','v1.5'],
+                    seed=k.seed,key='HP13_formal_hp_second_cc_1111',initial=h,
+                    config='example',plan=ck.S_FORMAL_PLAN[0],environment='cpu',
+                    data='fixture',protocol='synthetic')
+        binding = dict(info,chain=ck.historical_digest(info))
+        with patch.dict(ck.INITIAL,S=(h,)),patch.dict(ck.BINDING,S=(binding['chain'],)):
+            reg = ck.check_initial(model,dict(initial=initial,binding=binding))
+            self.assertEqual(reg['initial'],h)
+            self.assertEqual(reg['historical_binding'],binding['chain'])
+            m = reg['manifest']
+            self.assertEqual(m['optimizer_order'],list(dict(model.named_parameters())))
+            self.assertEqual(set(m['unused']),ck.UNUSED)
+            self.assertEqual(set(m['origins']),set(m['state_order']))
+            self.assertEqual((len(m['common']),len(m['branch']),len(m['buffers'])),(91,8,1))
+            self.assertEqual(m['origins'][ck.BRANCH+'stem.weight'],'haar7001')
+            other = copy.deepcopy(reg)
+            other['construction_rng']['before']['cpu'] = 'other'
+            with self.assertRaisesRegex(ValueError,'constructor streams'):
+                ck.c04_digest(other)
+            other['construction_rng']['after']['cpu'] = 'other'
+            self.assertEqual(ck.c04_digest(other),ck.c04_digest(reg))
+            other['manifest']['optimizer_order'].reverse()
+            self.assertNotEqual(ck.c04_digest(other),ck.c04_digest(reg))
+            for edit,cause in [({'plan':ck.S_FORMAL_PLAN[1]},'formal plan'),
+                               ({'config':'other'},'formal chain')]:
+                changed = dict(info,**edit)
+                changed['chain'] = ck.historical_digest(changed)
+                with self.assertRaisesRegex(ValueError,cause):
+                    ck.check_initial(model,dict(initial=initial,binding=changed))
+
     def test_strict_install(self):
         with ck.isolated(31):
             m = NS(detector=nn.Linear(2,3),speaker=nn.Linear(1,1))

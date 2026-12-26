@@ -15,8 +15,6 @@ empty TMPDIR outside all historical materials. These commands use no real inputs
 ```sh
 export CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
-python -B -m hp13.dispatch --help
-python -B -m hp13.dispatch --list
 python -B -m unittest -v hp13.checks.test_interfaces \
     hp13.checks.test_protocol \
     hp13.checks.test_inputs \
@@ -25,7 +23,10 @@ python -B -m unittest -v hp13.checks.test_interfaces \
     hp13.checks.test_checkpoints \
     hp13.checks.test_evaluation \
     hp13.checks.test_operators \
-    hp13.checks.test_model
+    hp13.checks.test_model \
+    hp13.checks.test_fusion hp13.checks.test_gradients hp13.checks.test_release \
+    hp13.checks.test_storage hp13.checks.test_resources hp13.checks.test_analysis \
+    hp13.checks.test_scoring hp13.checks.test_handoffs
 ```
 
 The tests use generated integer maps, CPU tensor operators, controlled decoder
@@ -70,7 +71,7 @@ historical script to supply a grant. The CLI refuses root workers and optimized 
 
 * protocol.RULES defines operation, role, split and minimum evidence. validate,
   verify_decisions and frozen_check further restrict scope. The grant identifies
-  protocol HP13-v1.2, digest(manifest()), package(), batch, scope, worker, root,
+  protocol HP13-v1.2-r2, digest(manifest()), package(), batch, scope, worker, root,
   registry, request, attempt, op, key [dataset,arm,seed], uid, switches, role,
   split, start, step, payload, environment, data, expires, suspended, limits and
   evidence. Use design.digest for canonical JSON commitments, design.sha for
@@ -100,15 +101,15 @@ historical script to supply a grant. The CLI refuses root workers and optimized 
   covers [bounds,tokens], with zero-based inclusive global caption slots.
   B04.coverage binds the audit bitmap. Only the sampling role receives them.
   S also needs r6.jsonl.gz and the two original worker commitments. The broker
-  projects only the approved entries from released.jsonl.gz into segment.jsonl.gz
-  with the selected labels, plus just those asset rows. Never project all labels,
-  the bitmap or change flags into either computation path.
+  holds released.jsonl.gz privately. Workers receive only an ID schedule and assets.
+  The main process accepts one current batch via release.current. Never mount
+  segment.jsonl.gz, the archive, the bitmap or any extra file for a consumer.
 * Compatibility has exactly two updates per route. A separate supplement digest
   binds the distinct approved forward-only batch numbers. A positive forward
   cannot supply missing gradient evidence. compatval sees model.pt and only the
   original validation signature. Missing original tokens limit the comparison.
 * candidate and authorize produce two different D04 documents for external
-  sign-off. Provide history and, for formal operations, the eight trial digests,
+  sign-off. Provide history and, for formal operations, the eight trial documents,
   E03 and E04. Trial windows are 0..650, 650..651 and 640..651. The formal
   windows start at multiples of 1000 and use new states. Each restore needs a
   committed parent and the exact state bytes. Separate state, model and proof
@@ -138,3 +139,77 @@ All transitions require a new externally approved operation. Stop on any identit
 resource, privilege, input or receipt conflict. Preserve failed attempts and the
 earliest divergence. CPU unit checks do not qualify a real dataset, deployment,
 optimizer update, restore, reuse decision, scorer or model result.
+
+## Revision 2 handoffs
+
+This is a protocol revision of v1.2. Old grants, receipts and registries cannot
+be implicitly converted. A signed projection means an independent supervisor
+has authenticated the original and included the canonical projection digest in
+the immutable grant. This library never signs, infers permission or starts a
+service. The operator must provision one isolated process per role and request.
+No CPU check demonstrates deployment, real scoring compatibility or permission.
+
+1. The root-owned meter_path record has worker, package, request, grant (the
+   request digest) and limits. Supply observed, valid_until, meter and space,
+   plus available/peak byte pairs vram, ram, shm for compute. Refresh from the
+   actual quota, ledger and remaining obligations. Used time and paid or written
+   items belong to the observed side only. Check every guard and before the first
+   payload read. Close uses a distinct accounting-only grant. E04 requires the
+   actual measurements in resources._measurement, including retained witnesses,
+   archives and the per-row reload bounds. Keep ten generations unless rolling
+   is independently approved. Include all additional witnesses in peak estimates.
+2. B04 seals metadata.origin as projection before the restricted audit, including
+   the original row identities, slot conversion and support. Hand off only the
+   approval returned by input_check as audit. Pin its digest as B04.val or,
+   after G02 plus TEST permission and input audit, B04.test. Reference and vocab
+   commitments are canonical object digests. Never expose references to generation.
+3. Keep the full registration including construction_rng. Use c04_digest for
+   the stable C04 commitment. plan takes that registration and produces proof,
+   schedule.json, a private archive, and contract. C05.offline is proof.stream.
+   C05.contract is digest(contract). N05 is the matching reviewed C seed pin.
+   Send only this contract to compatval. All same-condition, same-seed arms use
+   the same common registration, initial, plan, stream and inventory commitments.
+4. Follow release.py for supervisor deployment. delivery binds worker_pid and
+   supervisor_pid. Use a common PID and network namespace with verified peer
+   credentials. The external custodian owns read-only archives and durable,
+   single-use release intents. The schedule is the ID-only subset for this grant.
+   Eight workers can prefetch image features. They cannot request labels.
+   Each compat route has its own approved jobs.actions entry and intent/done or
+   uncertain witness. Count both physical routes even if a comparison later fails.
+5. reuse.archive is an independent ten-point source index under evidence.archive.
+   archive_check specifies the per-point file, key, split, value and config fields.
+   Preserve the original metric projection or an explicitly retained S nonwinner
+   utility. M also requires its original index, scorer, normalization and a signed
+   comparison including the exact G loader steps. An absent source blocks reuse.
+   For compatval, pin val_origin from original metadata before loading a model.
+   Keep file bytes distinct from normalized signature content, ordered IDs and
+   batch bounds. Tokens may be absent only when the original lacks them.
+6. D04 candidate takes all decisions and a common map keyed by lineage.slot.
+   Issue technical requests in TRIAL order with the previous approved document.
+   main, from650, from640 denote full authenticated segment results. For VAL use
+   only lineage.projection(segment) pinned as trial650 or F01.segment with the
+   final commit digest as F02.segment. No training rows in generation views.
+   Bind trialval or val to the generation subobject. Pin trialscore to shared.raw.
+   resume_check consumes the three segments, model receipt, generation and raw.
+   E03 pins the eight resulting documents. E04.capacity includes trial_index
+   from the custodian's independent resume_check receipts (uid to document digest).
+   Its digest is resume_index. Authorize binds E04 to that capacity object.
+   Formal continuation uses completion plus the committed parent. A key boundary
+   requires the previous formal key's 10000 completion, without copying weights.
+7. E02 uses the historical VAL origin plus original, cold and warm records.
+   Pin proof and its digest separately from the generation backend. shared.json
+   holds raw and summary and, for formal VAL, completion. For G01 authenticate
+   ledger from candidate summaries and originals from the independent generation
+   and raw score records. The second reader reconstructs every candidate. The
+   approved per-key winner.reload projection alone is G01 for reload. Supply
+   that as winner, plus generation and the original targets. For freeze G01 is
+   the full winners map digest. Carry binding, VAL prediction/vector/score digests,
+   scorers and the exact signed history map in the batch lock.
+8. Preserve registry digests, per-attempt witnesses and immutable completed
+   outputs. A verified interrupted 640 publication may continue from 641 inside
+   the original main window. Require independent replay approval and complete
+   prefix equality. A completed layout, seal or result is adopted read-only.
+   Ambiguous work stays on hold. Never regenerate lost event evidence.
+   I01 consumes the approved frozen, selected, scores and diagnostic projections
+   specified by analysis.report. I02 uses storage.logical and per-layout actual
+   calls, keeping 274 planned scoring requests distinct from 278 logical items.

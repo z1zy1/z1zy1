@@ -1,6 +1,6 @@
 """D01-D03 adjudication from authenticated, read-only projections, never scores as gates.
 
-adjudicate(key, evidence) consumes the following auditor records. No implicit
+adjudicate(key, evidence, authority) consumes the following auditor records. No implicit
 fallback or run scheduling. Exceptions hold the affected group for review.
 
 * identity: uid plus SHA256 strings for initial (formal binding), backend, source
@@ -19,14 +19,14 @@ fallback or run scheduling. Exceptions hold the affected group for review.
   NN has separate training and inference records. P's 125 boundaries are never
   promoted to full trajectories. m_links checks inter-arm evidence by seed.
 
-Call group({Key: evidence, ...}) for a three-seed decision. The caller must
+Call group({Key: evidence, ...}, authorities) for a three-seed decision. The caller must
 authenticate each record, code/environment, current input and budget separately.
 """
 import math
 import re
 
 from .design import HISTORY, POINTS, SEEDS, SIZES, SWITCH, cursor, digest, lr, require
-from .sampling import C_INPUT, require_n05, validate_plan
+from .sampling import C_INPUT, verified_n05, validate_plan
 from .evaluation import utility
 
 
@@ -83,8 +83,8 @@ def old_selection(key, selected, weight):
     rank, exact = [], 0
     for row in rows:
         step = row['step']
-        require(type(step) is int and row.get('uid',key.uid) == key.uid
-                and row.get('split','val') == 'val', 'candidate key')
+        require(type(step) is int and row.get('uid') == key.uid
+                and row.get('split') == 'val', 'candidate key')
         hashes(row, ('weight','receipt'))
         if 'metrics' in row:
             value = utility(row['metrics'])
@@ -170,7 +170,17 @@ def compare_compat(key, record, proof, identity):
             all(record[k] == identity[k] for k in ('initial','plan','backend')) and
             record['old_source'] == identity['source'] and record['plan'] == proof['plan'],
             'compatibility binding')
+    from .jobs import actions
+    from .training import observation_sources
     updates = record['updates']
+    require(record['actions']==actions(key,proof,[s['step'] for s in record['supplement']]),
+            'compatibility action coverage')
+    for row in updates:
+        hashes(row,('connected','adam_reference'))
+    for row in list(updates)+[s['trace'] for s in record['supplement']]:
+        probe = set(row['forward'])-{'word','mask','target'}
+        require('D' in probe and row['observations']==observation_sources(key,probe),
+                'route observation provenance')
     hits = compare_updates(key, updates, proof)
     first = next(i for i,row in enumerate(updates,1) if row['nonempty'])
     require(record['first_nonempty'] == first, 'nonempty audit')
@@ -232,10 +242,105 @@ def m_links(verdicts):
     return digest(by_id)
 
 
-def adjudicate(key, evidence):
+# File identities from table 12. Normalized M content is checked separately.
+M_ORIGIN = {
+    "NN": [
+        "60cd46a10e4d9786ca96c26270d94b67852cabc6ef3e38c0bd9e29443733d789",
+        "7ad45e1d0f630c11de67d1dbc674825ad3f69a4b5533524a7794b665f158eaaa"
+    ],
+    "G": [
+        "60cd46a10e4d9786ca96c26270d94b67852cabc6ef3e38c0bd9e29443733d789",
+        "7ad45e1d0f630c11de67d1dbc674825ad3f69a4b5533524a7794b665f158eaaa"
+    ],
+    "P": [
+        "0d8d10b3b485c1fc8bd55f562482fc720d31926ac1f1c3b412b490e4623b0ee5",
+        "2131cabac36641a31f820bbe1b219b5fe84b9354afe7373d0ee06279205d2b52"
+    ],
+    "H": [
+        "ce893b32e1fd4fb35f492c6c56033469a5a0764b502ed06cfe30006c243f14c6",
+        "56c1d91cb8799a10d31f1077e686d9b020158b6fdaa18aa1cade64291036ea25"
+    ],
+    "Pool": [
+        "e8c5a2a2f059d9f0d3285b5b3a2fe49fb4df824e7872526d01bae728cd6c4983",
+        "04c8ff81031d45c1b23ae67afa93b8b256a288926b5f4a4d092f150aeba4f3ca"
+    ],
+    "Full": [
+        "9b0355cf5150e7d0375a81612f6556039e5448e424a8f3db36e7a4ec10fb46c2",
+        "216fe37ed785d191076249ff2d5681f0167687abb0fd3c9844bf03b9df3673f3"
+    ]
+}
+
+
+def archive_check(key, identity, selected, archive, approval, history=None):
+    """Bind typed, independent archive index entries before looking at rank."""
+    require(digest(archive)==approval and archive['uid']==key.uid and
+            archive['identity']==digest(identity),'archive authority')
+    rows = archive['points']
+    require(set(rows)==set(map(str,POINTS)),'archived points')
+    for row in selected['rows']:
+        t = row['step']
+        source = rows[str(t)]
+        kind = 'metrics' if 'metrics' in row else 'utility'
+        require(source['uid']==key.uid and source['split']=='val' and source['step']==t and
+                source['kind']==kind and source['weight']==row['weight'] and
+                source['config']==identity['config'] and source['value']==digest(row[kind])
+                and source['file']==row['receipt'],'archive point origin')
+        if t==key.old_step:
+            require(source['file']==identity['val_score'] and
+                    source['prediction']==identity['val_prediction'],'selected VAL origin')
+    if key.ds=='M':
+        from .scoring import M_ENV
+        require([history['input_index'],history['scorer']]==M_ORIGIN[key.arm] and
+                archive['normalized']==M_ENV and archive['comparison']==digest(history),
+                'M provenance')
+        if key.arm=='G':
+            require(archive['loader_steps']==history['loader_steps'] and
+                    all(type(u) is int for u in history['loader_steps']),'G loader origin')
+
+
+def val_origin(key,identity,signature,contract,binding,serializer,ids):
+    """Authority covers the original file AND its typed content projection."""
+    identity_check(key,identity)
+    require(set(signature) in ({'ids','text','serialization','bounds'},
+                               {'ids','text','serialization','bounds','tokens'}),'signature fields')
+    hashes(signature,signature)
+    require(key.ds in ('S','C') and identity['plan']==contract['plan'] and
+            identity['initial']==contract['initial'] and signature['ids']==ids and
+            digest(serializer)==signature['serialization'],'historical VAL projection')
+    return dict(uid=key.uid,seed=key.seed,arm=key.arm,ds=key.ds,split='val',
+                purpose='compatval',step=key.old_step,weight=identity['weight'],
+                prediction_file=identity['val_prediction'],score_file=identity['val_score'],
+                vocab=identity['vocab'],config=identity['config'],source=identity['source'],
+                contract=digest(contract),binding=digest(binding),signature=digest(signature),
+                tokens='tokens' in signature,ids=ids,serializer=digest(serializer))
+
+
+def validation_check(key,v,identity,contract,origin):
+    model = v['model']
+    require((origin['ds'],origin['arm'],origin['seed'])==tuple(key) and
+            origin['purpose']=='compatval' and origin['split']=='val' and
+            origin['step']==key.old_step and origin['source']==identity['source'] and
+            origin['weight']==identity['weight'],'original VAL source')
+    require(v['origin']==origin and origin['signature']==digest(v['original']) and
+            origin['tokens']==('tokens' in v['original']) and
+            origin['contract']==digest(contract) and origin['uid']==key.uid and
+            origin['prediction_file']==identity['val_prediction'] and
+            origin['score_file']==identity['val_score'] and origin['config']==identity['config'] and
+            origin['vocab']==identity['vocab'] and origin['serializer']==v['original']['serialization']
+            and origin['ids']==v['original']['ids'],'original VAL source')
+    require(model['uid']==key.uid and model['purpose']=='compatval' and
+            model['step']==key.old_step and model['weight']==identity['weight'] and
+            model['binding']==origin['binding'] and v['backend']==identity['backend'],
+            'wrong VAL model')
+    return compare_val(v['original'],v['current'])
+
+
+def adjudicate(key, evidence, authority):
     key.check(SWITCH[key.arm])
     identity = evidence['identity']
     identity_check(key,identity)
+    archive = evidence['archive']
+    archive_check(key,identity,evidence['selected'],archive,authority,evidence.get('history'))
     selection = old_selection(key,evidence['selected'],identity['weight'])
     if key.ds == 'M':
         scope = m_scope(key,evidence['history'])
@@ -243,18 +348,24 @@ def adjudicate(key, evidence):
         plan = evidence['plan']
         validate_plan(key,plan)
         if key.ds == 'C':
-            require_n05(plan['n05'],key.seed)
-        hits = compare_compat(key,evidence['compat'],plan,identity)
-        v = evidence['validation']
-        scope = dict(nonempty_updates=hits, validation=compare_val(v['original'],v['current']),
-                     stream=plan['stream'], sampling=plan['sampling'])
-    result = dict(uid=key.uid, step=key.old_step, weight=identity['weight'], selection=selection,
-                  scope=scope, evidence=digest(evidence))
+            verified_n05(plan['n05'],key.seed)
+        record = evidence['compat']
+        hits = compare_compat(key,record,plan,identity)
+        contract = evidence['contract']
+        require(record['contract']==contract and contract['stream']==plan['stream'] and
+                contract['plan']==identity['plan'] and contract['initial']==identity['initial'],
+                'plan compatibility')
+        level = validation_check(key,evidence['validation'],identity,contract,archive['origin'])
+        scope = dict(nonempty_updates=hits,validation=level,contract=contract,
+                     stream=plan['stream'],sampling=plan['sampling'])
+    result = dict(uid=key.uid,step=key.old_step,weight=identity['weight'],selection=selection,
+                  scope=scope,evidence=digest(evidence),val_prediction=identity['val_prediction'],
+                  val_score=identity['val_score'],score=identity['score'],prediction=identity['prediction'])
     result['decision'] = digest(result)
     return result
 
 
-def group(keys_evidence):
+def group(keys_evidence, authorities=None):
     require(len(keys_evidence) == 3 and len({k.group for k in keys_evidence}) == 1 and
-            sorted(k.seed for k in keys_evidence) == list(SEEDS), 'whole group only')
-    return [adjudicate(k,keys_evidence[k]) for k in sorted(keys_evidence)]
+            sorted(k.seed for k in keys_evidence) == list(SEEDS) and authorities, 'whole group only')
+    return [adjudicate(k,keys_evidence[k],authorities[k.uid]) for k in sorted(keys_evidence)]

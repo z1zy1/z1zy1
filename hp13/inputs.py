@@ -37,6 +37,8 @@ def _manifest(raw, ds, split, basic, bounds):
     require({k:obj['artifacts'][name]['sha256'] for k,name in BASIC.items()}==basic, 'basic digest')
     samples = obj['samples']
     n = sum(SIZES[ds])
+    require(all(type(r['index']) is int or type(r['index']) is str and
+                re.fullmatch('0|[1-9][0-9]*',r['index']) for r in samples),'original index type')
     require(len(samples)==len({r['sample_id'] for r in samples})==n and
             sorted(int(r['index']) for r in samples)==list(range(n)) and
             Counter(r['split'] for r in samples)==dict(zip(SPLITS,SIZES[ds])), 'source IDs')
@@ -45,17 +47,24 @@ def _manifest(raw, ds, split, basic, bounds):
             [(r['id'],r['global_index']) for r in bounds], 'source order')
     phases = ['A','B']+(['semA','semB'] if ds=='S' else ['diff'])
     records = []
-    for s in subset:
+    for i,s in enumerate(subset):
         files = s['visual']+s['semantic']
         require(len(s['visual'])==2 and len(files)==len(phases) and
                 len(set(x['path'] for x in files))==len(files) and
                 all(re.fullmatch('[a-f0-9]{64}',x['sha256']) for x in files),'source phases')
-        records.append(dict(zip(phases,[x['sha256'] for x in files]),id=s['sample_id']))
+        records.append(dict(zip(phases,[x['sha256'] for x in files]),id=s['sample_id'],
+                            ds=ds,split=split,index=i,global_index=int(s['index'])))
     return digest(records)
 
 
 def phase_digest(rows):
-    return digest([dict({p:v['sha256'] for p,v in r['assets'].items()},id=r['id']) for r in rows])
+    records = []
+    for r in rows:
+        require(type(r['index']) is type(r['global_index']) is int and r['global_index']>=0,
+                'source index')
+        records.append(dict({p:v['sha256'] for p,v in r['assets'].items()},id=r['id'],
+                            ds=r['ds'],split=r['split'],index=r['index'],global_index=r['global_index']))
+    return digest(records)
 
 
 def _vocabulary(vocab,ds):
@@ -116,13 +125,32 @@ def _labels(ds, raw, vocab, bounds, captions, slots):
     return unknown
 
 
-def audit_files(key,split,root,metadata,ordered):
+def origin(ds,split,source_lock,basics,phases,bounds,vocab,captions,reference,support):
+    """Build from independently extracted source rows BEFORE creating a view.
+
+    The original reader supplies the sliced absolute H5 bounds, texts and
+    references in original order. A separate grant binds this projection,
+    including ordered tokens. The receiver also checks the H5 slot, padding,
+    length and token bytes against that representation.
+    """
+    return dict(version='HP13-origin.2',ds=ds,split=split,source_lock=source_lock,
+                basics=basics,phases=phases,bounds=digest(bounds),vocab=digest(vocab),
+                captions=digest(captions),reference=digest(reference),
+                labels=digest([bounds,token_projection(bounds,captions,vocab)]),support=support)
+
+
+def verify_origin(expected,actual,proof):
+    require(digest(expected)==proof, 'unsigned original projection')
+    require(digest(actual)==proof, 'projection conversion mismatch')
+
+
+def audit_files(key,split,root,metadata,ordered,*,proof=None):
     key.check(SWITCH[key.arm])
     root = Path(root)
     ds = key.ds
     require(root.is_absolute() and root.resolve(strict=True)==root and split in SPLITS,
             'audit root or split')
-    require(set(metadata)=={'ds','split','source_lock','basics','assets','ordered'}
+    require(set(metadata)=={'ds','split','source_lock','basics','assets','ordered','origin'}
             and (metadata['ds'],metadata['split'])==(ds,split) and
             metadata['ordered']==digest(ordered) and len(ordered)==len(set(ordered))==
             SIZES[ds][SPLITS.index(split)], 'split identity')
@@ -148,10 +176,19 @@ def audit_files(key,split,root,metadata,ordered):
     if ds!='S' or split!='train':
         expected = {2:1,3:3,4:5,5:1218} if (ds,split)==('S','test') else {5:len(ordered)}
         require(Counter(map(len,caps.values()))==expected, 'sentence counts')
+    source_record = metadata['origin']
+    support = source_record['support']
+    actual = origin(ds,split,sha(source),basic,phases,bounds,files['vocab'],caps,
+                    files['reference'],support)
+    verify_origin(source_record,actual,proof)
+    if split!='train':
+        from .scoring import reference_view
+        reference_view(ds,split,ordered,files['reference'])
     unknown = _labels(ds,files['h5'],files['vocab'],bounds,caps,slots)
     if ds=='S' and split!='test':
         require(unknown==(0 if split=='train' else 88),'S unknown words')
     result = dict(ordered=digest(ordered),bounds=digest(bounds),source_lock=sha(source),phases=phases,
+                origin=proof,support=support,
                 projection=digest(metadata),vocab=digest(files['vocab']),slots=digest(slots),
                 reference=digest(files['reference']),count=n,unknown=unknown)
     result['generation_vocab'] = digest({str(i):word for word,i in files['vocab'].items()})

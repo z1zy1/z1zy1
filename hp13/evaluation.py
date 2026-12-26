@@ -40,6 +40,8 @@ def render(buffer, words):
 
 def audit_event(buffer, text, words, event):
     """Audit only. Missing cause evidence never grants a second prediction."""
+    require(all(type(x) is int and x!=1 and 0<=x<(956 if len(buffer)==23 else 860)
+                for x in buffer),'hidden return slot')
     actual,length,count,stop = render(buffer,words)
     require(actual == text, 'return/text mismatch')
     require(event is not None, 'missing evidence')
@@ -138,12 +140,16 @@ def _rank_a(key,ledger):
     result = []
     for row in ledger:
         require(row['uid']==key.uid and type(row['step']) is int and
-                row.get('split','val')=='val', 'candidate identity')
+                row.get('split')=='val', 'candidate identity')
+        from .lineage import check_generation
+        check_generation(key,row['generation'],'val')
         require(all(_hash(row[name]) for name in HASHES), 'candidate hashes')
         require(row['receipt']==digest({k:v for k,v in row.items() if k!='receipt'}), 'receipt')
         result.append((utility(row['metrics']),row['step'],row['weight']))
-    for name in ('ids','initial','plan','environment','data','reference'):
+    for name in ('ids','initial','plan','environment','data','reference','e02'):
         require(len({r[name] for r in ledger})==1,'identity drift '+name)
+    for name in ('audit','backend','config','package','batch','binding','contract','vocab','decoder'):
+        require(len({r['generation'][name] for r in ledger})==1,'VAL drift '+name)
     return sorted(result,key=lambda t:(-t[0],t[1]))
 
 
@@ -167,15 +173,40 @@ def _rank_b(key,artifacts):
 
 def select(key,ledger,artifacts):
     require(key in FORMAL and ledger is not artifacts, 'formal independent sources')
-    a,b = _rank_a(key,ledger),_rank_b(key,artifacts)
+    from .lineage import score_summary
+    a = _rank_a(key,ledger)
+    require(all(set(x)=={'generation','raw'} for x in artifacts),'independent raw artifacts')
+    artifacts = [score_summary(key,x['generation'],x['raw']) for x in artifacts]
+    b = _rank_b(key,artifacts)
     for x,y in zip(a,b):
         require(x[1:]==y[1:] and abs(x[0]-y[0])<=1.e-12,'rank divergence')
     by_step = {x['step']:x for x in artifacts}
     for row in ledger:
         other = by_step[row['step']]
-        require(all(canonical(row[k]) == canonical(other[k]) for k in HASHES+('metrics',)),
+        require(canonical(row)==canonical(other),
                 'artifact drift')
-    return dict(next(r for r in ledger if r['step']==a[0][1]), ranking=a)
+    row = next(r for r in ledger if r['step']==a[0][1])
+    return dict(row,ranking=a,reload=reload_authority(row,a))
+
+
+def reload_authority(row,ranking):
+    return dict(uid=row['uid'],step=row['step'],weight=row['weight'],generation=digest(row['generation']),
+                score=row['receipt'],ranking=digest(ranking))
+
+
+def reload_link(k,r,p):
+    from .lineage import check_generation
+    g,t = p['generation'],p['targets']
+    check_generation(k,g,'val')
+    authority = p['winner']
+    require(set(authority)==set('uid step weight generation score ranking'.split()) and
+            digest(authority)==r['evidence']['G01'] and _hash(authority['score']) and
+            _hash(authority['ranking']) and all(authority[n]==g[n] for n in ('uid','step','weight'))
+            and digest(g)==authority['generation'] and
+            all(g[n]==r[n] for n in ('uid','weight','step','ids','data','package','batch','vocab'))
+            and g['backend']==r['environment'] and g['config']==digest(r['configuration'])
+            and g['binding']==digest(p['binding']) and g['audit']==digest(p['audit'])
+            and g['targets']==t['sha256']==digest(t['rows']),'first VAL targets or environment')
 
 
 def freeze(winners,reloads,histories,scope):
@@ -189,7 +220,13 @@ def freeze(winners,reloads,histories,scope):
                 row['uid']==k.uid and _hash(row['weight']) and _hash(proof['proof']) and
                 (row['step'],row['weight'])==tuple(rank[0][1:])==(proof['step'],proof['weight']),
                 'selection/reload proof')
-        require(row['receipt']==digest({x:v for x,v in row.items() if x not in ('receipt','ranking')}),
+        g = row['generation']
+        require(row['reload']==reload_authority(row,rank),'winner approval')
+        require(proof['uid']==k.uid and proof['proof']==g['targets'] and
+                proof['generation']==digest(g) and digest(proof['model'])==g['model'] and
+                proof['backend']==g['backend'] and g['uid']==k.uid and g['step']==row['step'] and
+                g['weight']==row['weight'],'original VAL vs reload')
+        require(row['receipt']==digest({x:v for x,v in row.items() if x not in ('receipt','ranking','reload')}),
                 'winning record')
     for k in HISTORY:
         old = histories[k.uid]

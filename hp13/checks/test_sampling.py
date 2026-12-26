@@ -143,6 +143,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(set(s.S_PLAN),set(map(str,SEEDS)))
         proof = dict(ds='S',seed=S.seed,exposures=319630,steps=10000,
                      batch_hashes={str(i):H for i in range(1,10001)},
+                     schedule_hashes={str(i):H for i in range(1,10001)},
                      n05=None,sampling='r6-observed',plan=H,workers=H)
         proof['stream'] = digest(proof)
         with self.assertRaisesRegex(ValueError,'historical scope'):
@@ -174,13 +175,14 @@ class Reuse(unittest.TestCase):
         self.assertRaises(ValueError,r.compare_updates,C,rows,proof)
 
     def test_ten_point_selection_and_partial_utility(self):
-        rows = [dict(step=u,weight=digest(u),receipt=H,
+        rows = [dict(uid=S.uid,split='val',step=u,weight=digest(u),receipt=H,
                      metrics=dict.fromkeys(METRICS,1 if u==10000 else .5)) for u in POINTS]
         item = dict(rows=rows,ranking=[10000]+list(POINTS[:-1]),step=10000,weight=digest(10000))
         self.assertEqual(r.old_selection(S,item,item['weight'])['raw'],10)
         rows[0]['utility'] = r.utility(rows[0].pop('metrics'))
         self.assertEqual(r.old_selection(S,item,item['weight'])['utility_only'],1)
-        self.assertRaises(ValueError,r.old_selection,C,item,item['weight'])
+        bad = dict(item,rows=[dict(x,uid=C.uid) for x in rows])
+        self.assertRaisesRegex(ValueError,'missing original scores',r.old_selection,C,bad,item['weight'])
         self.assertRaises(ValueError,r.old_selection,S,item,H)
         rows[1]['metrics']['CIDEr'] = math.nan
         self.assertRaises(ValueError,r.old_selection,S,item,item['weight'])

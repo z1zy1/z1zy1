@@ -1,6 +1,11 @@
 """Small in-memory projections, no historical manifests or real captions."""
 import io
 import json
+import os
+
+import numpy as np
+from PIL import Image
+from hp13 import pixels
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -75,8 +80,91 @@ class ProjectionTests(unittest.TestCase):
             i._vocabulary(vocab,'C')
 
     def test_phase_binding(self):
-        row = dict(id='x',assets={name:dict(sha256=digest(name)) for name in ('A','B','diff')})
+        row = dict(ds='M',split='val',index=0,global_index=77,id='x',assets={name:dict(sha256=digest(name)) for name in ('A','B','diff')})
         original = i.phase_digest([row])
         assets = row['assets']
         assets['A'],assets['B'] = assets['B'],assets['A']
         self.assertNotEqual(original,i.phase_digest([row]))
+
+        assets['A'],assets['B'] = assets['B'],assets['A']
+        for field,new in (('global_index',3),('index',1),('split','train'),('ds','C')):
+            self.assertNotEqual(original,i.phase_digest([dict(row,**{field:new})]))
+        with self.assertRaisesRegex(ValueError,'source index'):
+            i.phase_digest([dict(row,index=False)])
+
+    def test_original_index_against_reissued_rows(self):
+        phases = ('A','B','diff')
+        entries = [dict(path=k,sha256=digest(k)) for k in phases]
+        samples,rows,bounds = [],[],[]
+        for split,n in zip(i.SPLITS,i.SIZES['M']):
+            for local in range(n):
+                j = len(samples)
+                name = str(j)
+                item = dict(sample_id=name,index=j,split=split)
+                if split=='val':
+                    item.update(visual=entries[:2],semantic=entries[2:])
+                    rows.append(dict(ds='M',split='val',id=name,index=local,global_index=j,
+                                     assets=dict(zip(phases,entries))))
+                    bounds.append(dict(id=name,global_index=j))
+                samples.append(item)
+        basic = {k:digest(k) for k in i.BASIC}
+        artifacts = {name:dict(sha256=basic[k]) for k,name in i.BASIC.items()}
+        raw = json.dumps(dict(samples=samples,artifacts=artifacts))
+        proof = i._manifest(raw,'M','val',basic,bounds)
+        self.assertEqual(proof,i.phase_digest(rows))
+        rows[0]['global_index'] += 1
+        self.assertNotEqual(proof,i.phase_digest(rows))
+        bounds[0]['global_index'] += 1
+        with self.assertRaisesRegex(ValueError,'source order'):
+            i._manifest(raw,'M','val',basic,bounds)
+
+    def test_signed_slot_conversion(self):
+        def record(bounds):
+            return i.origin('M','val',digest('source'),{},digest('phase'),bounds,
+                            self.vocab,self.captions,self.refs,[])
+        good = record(self.bounds)
+        proof = digest(good)
+        i.verify_origin(good,record(self.bounds),proof)
+        changed = record([dict(self.bounds[0],start=11,end=12)])
+        with self.assertRaisesRegex(ValueError,'conversion mismatch'):
+            i.verify_origin(good,changed,proof)
+        with self.assertRaisesRegex(ValueError,'unsigned original'):
+            i.verify_origin(changed,changed,proof)
+
+    def test_png_mode(self):
+        def fake(mode):
+            data = io.BytesIO()
+            Image.new(mode,(256,256)).save(data,format='PNG')
+            data.seek(0)
+            return data
+        for ds,mode in (('C','L'),('M','L'),('M','RGB'),('S','RGB')):
+            self.assertEqual(pixels._map(ds,fake(mode)).shape[:2],(256,256))
+        for ds,mode in (('C','P'),('M','P'),('C','RGB'),('S','L')):
+            with self.assertRaisesRegex(ValueError,'map encoding'):
+                pixels._map(ds,fake(mode))
+
+    def test_same_inode(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root/'a').write_bytes(b'a')
+            (root/'b').write_bytes(b'a')
+            pixels._paths(root,dict(A=dict(file='a'),B=dict(file='b')))
+            os.link(root/'a',root/'c')
+            for path in ('c','./a'):
+                with self.assertRaisesRegex(ValueError,'aliased phases'):
+                    pixels._paths(root,dict(A=dict(file='a'),B=dict(file=path)))
+
+    def test_quadrant_support(self):
+        slots = np.zeros((4,49),bool)
+        for k in range(49):
+            slots[:,k] = (k==0 or (k//7 and k%7 and (k//7!=k%7 or k==40)))
+        pixels._support('S','train',slots,slots.tolist())
+        slots[1,8],slots[1,40] = True,False
+        with self.assertRaisesRegex(ValueError,'training slots'):
+            pixels._support('S','train',slots,slots.tolist())
+        slots[:,9:12] = False
+        expected = slots.tolist()
+        pixels._support('S','val',slots,expected)
+        slots[2,9],slots[2,40] = True,False
+        with self.assertRaisesRegex(ValueError,'quadrant slot identity'):
+            pixels._support('S','val',slots,expected)

@@ -58,18 +58,33 @@ def package():
     return digest({p.relative_to(root).as_posix():sha(p.read_bytes()) for p in files})
 
 
-def signoff(phase, decisions, candidate=None, trials=None, capacity=None):
+def signoff(phase, decisions, candidate=None, trials=None, capacity=None, *, common=None):
     """Calculate the document to submit for separate external approval, never sign."""
     require(set(decisions)=={k.uid for k in HISTORY} and all(hex64(v) for v in decisions.values()),
             'incomplete history')
-    first = dict(design='24-M0', positions=manifest(),history=decisions,
+    from .lineage import check_contract, slot, trial_document
+    require(common and set(common)=={slot(k) for k in FORMAL},'six shared plans')
+    for k in FORMAL:
+        check_contract(k,common[slot(k)])
+    first = dict(common=common,design='24-M0', positions=manifest(),history=decisions,
                  trials=[k.uid.replace('U1-', 'T11-') for k in TRIAL])
     if phase=='candidate':
         require(candidate is None and trials is None and capacity is None, 'candidate only')
         return first
     require(phase=='authorize' and candidate==digest(first) and hex64(capacity)
-            and set(trials)=={k.uid for k in TRIAL} and all(hex64(v) for v in trials.values()),
+            and set(trials)=={k.uid for k in TRIAL},
             'E03/E04')
+    seen,packages,scorers = set(),set(),{}
+    for k in TRIAL:
+        doc = trials[k.uid]
+        trial_document(k,doc,candidate)
+        require(doc['contract']==digest(common[slot(k)]) and
+                scorers.setdefault(k.ds,doc['e02'])==doc['e02'],'trial contract or scorer')
+        for token in doc['segments']+doc['parents']+[doc['generation'],doc['score']]:
+            require(token not in seen,'duplicate technical evidence')
+            seen.add(token)
+        packages.add((doc['batch'],doc['package']))
+    require(len(packages)==1,'mixed trial batch')
     return dict(candidate=candidate, tested=trials, capacity=capacity,
                 formal=[k.uid for k in FORMAL])
 
@@ -77,7 +92,7 @@ def signoff(phase, decisions, candidate=None, trials=None, capacity=None):
 def frozen_check(req,key):
     """Verify an opaque batch commitment without disclosing scores to workers."""
     table = req['frozen']
-    require(set(table)=={'items','proof','scope'} and hex64(table['proof']) and
+    require(set(table)=={'items','proof','scope','history','scorers'} and hex64(table['proof']) and
             table['scope']==req['scope'] and digest(table)==req['evidence']['G02'],'G02 lock')
     items = table['items']
     require(set(items)=={k.uid for k in FORMAL} and
@@ -91,6 +106,8 @@ def frozen_check(req,key):
     if req['op']=='test':
         require(item['request']==req['request'] and item['environment']==req['environment'] and
                 item['data']==req['data'] and item['vocab']==req['vocab'],'G02 projection')
+    if req['op']=='testscore':
+        require(req['evidence']['E02']==table['scorers'][key.ds],'TEST scoring identity')
     if req['op'] in ('diagnose','testscore'):
         seal = req['seal']
         require(digest(seal)==req['evidence']['H01'] and seal['ids']==req['ids']
@@ -99,7 +116,7 @@ def frozen_check(req,key):
 
 
 def validate(req):
-    require(req['op'] in RULES and req['protocol']=='HP13-v1.2' and req['design']==digest(manifest()),
+    require(req['op'] in RULES and req['protocol']=='HP13-v1.2-r2' and req['design']==digest(manifest()),
             'scope')
     op = req['op']
     role,split,deps = RULES[op]
@@ -117,12 +134,35 @@ def validate(req):
             needed.add(dict(S='B02',C='B01',M='B03')[key.ds])
         if key.ds=='C' and op!='input':
             needed.add('N05')
+    if key.ds=='C' and op in ('initial','plan','compat','compatval','reuse','trial','formal'):
+        from .sampling import N05_PINS
+        require(gates.get('N05')==N05_PINS[key.seed],'N05 seed pin')
+    if op in TRAIN+('compatval',) or op=='reuse' and key.ds!='M':
+        needed.add('C05.contract')
+    if op in ('valscore','trialscore','testscore'):
+        needed.add('E02')
+    if op in ('input','test_input'):
+        needed.add('projection')
+    if op in ('val','trialval','reload','compatval','valscore','trialscore'):
+        needed.add('B04.val')
+    if op=='testscore':
+        needed.add('B04.test')
+    needed.update(dict(reuse=['archive'],compatval=['original'],select=['ledger','originals'],
+                       resume_check=['main','from650','from640','trialval'],
+                       analysis=['G02','I01.sources']+(['D03'] if key.ds=='M' else [])
+                       ).get(op,[]))
+    if op=='trial' and req['start']:
+        needed.add('main')
     if op in TRAIN:
         needed.add('C04')
         if key.ds=='C':
             needed.add('N05')
     if op=='compat':
-        needed.add('coverage')
+        needed.update(('coverage','actions'))
+    if op=='trial' and req['start']==0 and key!=TRIAL[0]:
+        needed.add('previous_trial')
+    if op in ('input','plan','initial'):
+        require(key.ds in ('S','C') and req['start']==req['step']==0,'audit key')
     if op=='reuse' and key.ds!='M':
         needed.update(('C05.offline','two_routes','compatval'))
     require(all(hex64(gates.get(g)) for g in needed), 'missing stage evidence')
@@ -187,12 +227,17 @@ def verify_decisions(req):
     if not set(deps.split()) & {'D04.candidate','D04.formal'}:
         return
     evidence = req['evidence']
-    first = signoff('candidate',req['history'])
+    first = signoff('candidate',req['history'],common=req['common'])
     require(digest(first)==evidence['D04.candidate'],'candidate packet')
     if 'D04.formal' in deps.split():
-        final = signoff('authorize',req['history'],digest(first),req['trials'],evidence['E04'])
+        final = signoff('authorize',req['history'],digest(first),req['trials'],evidence['E04'],common=req['common'])
         require(digest(final)==evidence['D04.formal'] and digest(req['trials'])==evidence['E03'],
                 'formal packet')
+        for k in TRIAL:
+            doc = req['trials'][k.uid]
+            require(doc['package']==req['package'] and doc['batch']==req['batch'],'trial release')
+            if req['op']=='valscore' and k.ds==req['key'][0]:
+                require(evidence['E02']==doc['e02'],'changed scorer')
 
 
 def boundary(root, name, directory=False):
@@ -233,7 +278,7 @@ class Permit:
         require(type(run) is Run and run.active, 'inactive')
         self.run,self.key,self.purpose = run,run.key,run.req['op']
         self.route,self.supplement = route,supplement
-        self.next = run.req['start']+1
+        self.next = 641 if getattr(run,'resume_commit',None) else run.req['start']+1
         self.observed = 0
 
     def check(self,key,purpose,u,op):
@@ -265,9 +310,13 @@ class Run:
 
     def guard(self):
         require(self.active and self.req['expires']>time.time() and
-                digest(json.loads(self.path.read_bytes()))==self.identity and
+                digest(trusted(self.path))==self.identity and
                 digest(self.req)==self.identity,'revoked or expired')
-        reserve(self.out,self.req['limits'],self.req['role'] in ('compat','train','generate','score'))
+        live = trusted(Path(self.req['meter_path']))
+        require(live['request']==self.req['request'] and live['grant']==self.identity,
+                'stale meter')
+        reserve(self.out,self.req['limits'],self.req['role'] in ('compat','train','generate','score'),
+                live=live['limits'],close=self.req['op']=='close')
 
     def issue(self,route='new',supplement=None):
         self.guard()

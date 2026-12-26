@@ -11,7 +11,9 @@ from unittest.mock import patch
 from ..design import ALL,FORMAL,TRIAL,HISTORY,SWITCH,Key,canonical,digest,manifest,sha
 from .. import storage, protocol, resources, dispatch
 from ..jobs import supplement_steps, compare, verify_release, generation_rows
-from ..scoring import score
+from . import fixtures as fx
+from ..scoring import authorization
+from ..sampling import N05_PINS
 from ..pixels import checked_bytes
 
 H = digest('fixture')
@@ -21,17 +23,21 @@ def request(k,op):
     role,split,_ = protocol.RULES[op]
     stages = set('A01 A02 A03 B01 B02 B03 E01 supplement F03 C04 coverage previous_key N05 previous_candidate'.split())
     stages.update(protocol.RULES[op][2].split())
-    return dict(protocol='HP13-v1.2',request='example',batch='fiction',role=role,split=split,
+    stages.update('B04.test B04.val projection E02 C05.contract actions previous_trial'.split())
+    evidence = dict.fromkeys(stages,H)
+    if k.ds=='C':
+        evidence['N05'] = N05_PINS[k.seed]
+    return dict(protocol='HP13-v1.2-r2',request='example',batch='fiction',role=role,split=split,
                 key=list(k),uid=k.uid,design=digest(manifest()),switches=SWITCH[k.arm],op=op,
                 attempt=1,supplements=[264],start=0,step=1000,expires=time.time()+1800,package=H,scope=H,
                 payload=H,environment=H,data=H,workers=8,weight=H,order=1,suspended=False,
-                evidence=dict.fromkeys(stages,H),technical=k.uid.replace('U1-','T11-'))
+                evidence=evidence,technical=k.uid.replace('U1-','T11-'))
 
 
 def attach_freeze(r,ids):
     r.update(ids=ids,vocab=H)
     table = dict(items={k.uid:dict(weight=H,step=1000,ids=ids,package=H,data=H,environment=H,
-                                   vocab=H,request='q%d'%i) for i,k in enumerate(FORMAL)},scope=H,proof=H)
+                                   vocab=H,request='q%d'%i) for i,k in enumerate(FORMAL)},scope=H,proof=H,history={},scorers={'S':H,'C':H})
     table['items'][r['uid']]['request'] = 'example'
     r['frozen'] = table
     r['evidence']['G02'] = digest(table)
@@ -57,12 +63,12 @@ class Scope(unittest.TestCase):
 
     def test_full_signatures(self):
         history = {k.uid:H for k in HISTORY}
-        t = {k.uid:H for k in TRIAL}
-        first = protocol.signoff('candidate',history)
-        final = protocol.signoff('authorize',history,digest(first),t,H)
+        first = protocol.signoff('candidate',history,common=fx.common())
+        t = fx.trials(digest(first))
+        final = protocol.signoff('authorize',history,digest(first),t,H,common=fx.common())
         self.assertEqual(final['formal'],[k.uid for k in FORMAL])
-        self.assertRaises(ValueError,protocol.signoff,'authorize',history,H,t,H)
-        self.assertRaises(ValueError,protocol.signoff,'authorize',history,digest(first),{},H)
+        self.assertRaises(ValueError,protocol.signoff,'authorize',history,H,t,H,common=fx.common())
+        self.assertRaises(ValueError,protocol.signoff,'authorize',history,digest(first),{},H,common=fx.common())
         self.assertRaises(ValueError,protocol.signoff,'candidate',{})
         for k in TRIAL:
             r = dict(request(k,'trial'),step=650)
@@ -109,9 +115,9 @@ class Scope(unittest.TestCase):
     def test_real_entry_denies(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d)/'unissued'
-            self.assertRaises((ValueError,FileNotFoundError),dispatch.execute,str(path))
-            self.assertRaises(ValueError,dispatch.execute,None)
-            self.assertRaises(ValueError,score,path,{}, {}, {})
+            self.assertRaises((ValueError,FileNotFoundError),dispatch.open_request,str(path))
+            self.assertRaises(ValueError,dispatch.open_request,None)
+            self.assertRaises(ValueError,authorization,None)
             self.assertEqual(list(Path(d).iterdir()),[])
 
     def test_role_view(self):

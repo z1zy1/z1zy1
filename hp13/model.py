@@ -7,8 +7,28 @@ import torch.nn.functional as F
 
 from models.CARD import CARD
 from models.transformer_decoder import DynamicSpeaker
-from .design import WIDTH, SWITCH, sha, require
+from .design import WIDTH, SWITCH, sha, require, digest
 from .operators import Encoder, coordinates, visual
+
+
+def construction_streams():
+    """Observe initialized streams without initializing a GPU in a CPU worker."""
+    import random
+    import numpy as np
+    alg,keys,pos,gauss,value = np.random.get_state()
+    def tensor_hash(t):
+        return sha(t.cpu().numpy().tobytes())
+    return dict(python=digest(random.getstate()),
+                numpy=digest([alg,keys.tolist(),pos,gauss,value]),
+                cpu=tensor_hash(torch.get_rng_state()),
+                cuda=[tensor_hash(t) for t in torch.cuda.get_rng_state_all()]
+                     if torch.cuda.is_initialized() else [])
+
+
+def construction_receipt(before):
+    after = construction_streams()
+    require(before==after, 'constructor changed random stream')
+    return dict(before=before,after=after)
 
 
 @contextmanager
@@ -159,7 +179,7 @@ def fusion(f, key, q, x):
     a = f.norm(q+f.dropout(f.gamma.clamp(-.5,.5)*ctx.transpose(0,1).contiguous()))
     z = q+gate.view(n,1,1)*(a-q)
     require(torch.isfinite(z).all() and torch.equal(z[total[:,0]==0],q[total[:,0]==0]), 'bypass')
-    trace.update(memory=memory,pad=pad,position=position,rho=rho,summary=summary,gate=gate,Z=z)
+    trace.update(memory=memory,pad=pad,position=position,D=total,rho=rho,summary=summary,gate=gate,Z=z)
     return z,{k:v.detach() for k,v in trace.items()}
 
 
@@ -178,6 +198,7 @@ class Detector(CARD):
 class Model(nn.Module):
     def __init__(self, key, switches):
         super().__init__()
+        before = construction_streams()
         self.key = key.check(switches)
         seed = key.seed
         with isolated(seed+1001):
@@ -194,10 +215,15 @@ class Model(nn.Module):
             self.speaker = DynamicSpeaker(config(key))
         self.speaker.load_state_dict(decoder, strict=True)
         f = self.detector.semantic_cross_fusion
-        self.origins = {k:'public' if k in public else 'template' for k in template}
+        # Freeze the common state (templates include the positional buffer)
+        # before registering the optional branch, so its insertion order cannot
+        # silently replace an existing parameter or change its provenance.
+        self.origins = {k:'public' if k in public else 'template' for k in self.detector.state_dict()}
+        self.common_manifest = self.registration()
         if switches[3]:
             f.lsce_encoder = branch(WIDTH[key.ds], switches[3], seed)
         self.validate()
+        self.construction_rng = construction_receipt(before)
 
     def validate(self):
         f = self.detector.semantic_cross_fusion

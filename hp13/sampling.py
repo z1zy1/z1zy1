@@ -323,7 +323,7 @@ def verify_plan(key, train, tokens, candidate, *, n05=None, trajectory=None, anc
         require(trajectory is None and anchors is None, 'C source')
         expected = _old_c(key, train, n05, events)
     plan = hashlib.sha256(b'[')
-    seeds, batch_hashes, prefix = [], {}, []
+    seeds, batch_hashes, prefix, schedule = [], {}, [], {}
     count = 0
     it = iter(candidate)
     for step, old in enumerate(expected,1):
@@ -331,6 +331,7 @@ def verify_plan(key, train, tokens, candidate, *, n05=None, trajectory=None, anc
         item = next(it,None)
         require(item is not None, 'missing candidate')
         batch_hashes[str(step)] = _verify_row(key, item, old, train, tokens)
+        schedule[str(step)] = digest(item['ids'])
         if step <= 2:
             draw = [[i, train[i]['global_index'], slot] for i,slot in item['refs']]
             prefix.append([digest(item['ids']), digest(draw)])
@@ -348,7 +349,7 @@ def verify_plan(key, train, tokens, candidate, *, n05=None, trajectory=None, anc
             and not any(True for _ in it), 'unexpected plan length')
     proof = dict(ds=key.ds, seed=key.seed, train=digest(train), steps=10000,
                  exposures=count, plan=plan.hexdigest(), workers=digest(seeds),
-                 n05=n05, events=events, batch_hashes=batch_hashes,
+                 n05=n05, events=events, batch_hashes=batch_hashes,schedule_hashes=schedule,
                  prefix=prefix, offsets=OFFSETS.copy(), sampling='r6-observed' if key.ds=='S' else 'reconstruction-only')
     if key.ds == 'S':
         require(len(seeds) == 38 and anchors['batch_plan_sha256'] == proof['plan'] and
@@ -364,7 +365,7 @@ def verify_plan(key, train, tokens, candidate, *, n05=None, trajectory=None, anc
 def validate_plan(key, proof):
     require(proof['seed'] == key.seed and proof['ds'] == key.ds and
             proof['steps'] == 10000 and proof['exposures'] == cursor(key.ds,10000)[2]
-            and set(proof['batch_hashes']) == {str(i) for i in range(1,10001)}
+            and set(proof['batch_hashes']) == set(proof['schedule_hashes']) == {str(i) for i in range(1,10001)}
             and proof['stream'] == digest({k:v for k,v in proof.items() if k != 'stream'}),
             'plan identity')
     if key.ds == 'C':

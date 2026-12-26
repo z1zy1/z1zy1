@@ -2,7 +2,7 @@
 import math
 import time
 import os
-from .design import number, require, SWITCH
+from .design import number, require, SWITCH, digest
 
 MiB = 2**20
 GiB = 2**30
@@ -27,7 +27,7 @@ def estimate(s_full=False, c_nn=False, m=(), *, generations=10, state=240,
                 trial_updates=662*t, trial_pairs=(21164*s+21181*l)//3,
                 resumes=9*n, trial_resumes=2*t, points=10*n, tests=n, test_rows=test,
                 val_rows=10*val, trial_rows=val//3, reload_rows=reloads,
-                scores=11*n+t+3*(2+(k>0)), old_text=7569+3999*(k>0),
+                scores=11*n+t+3*(2+(k>0)), score_requests=11*n+t+2+(k>0), old_text=7569+3999*(k>0),
                 max_updates=10000*n+662*t+24, max_decode=10*val+val//3+test+reloads+7569,
                 max_extra_batches=24, max_extra_pairs=702, compat_pairs=768,
                 models=10*n+t, states=generations*n+2*t, event_bytes=test*64,
@@ -86,42 +86,85 @@ def reconcile(attempts):
         require(k not in seen and x['status'] in ('done','failed','cancelled','pending'), 'attempt')
         seen.add(k)
         d = totals.setdefault(k[0],dict(done=0,failed=0,cancelled=0,pending=0,seconds=0,cost=0))
-        require(not d['done'] and number(x['cost']) and number(x['seconds']), 'duplicate success or cost')
+        require(not d['done'] and not d['pending'] and number(x['cost']) and number(x['seconds']), 'duplicate success or cost')
         d[x['status']] += 1
         d['cost'] += x['cost']
         d['seconds'] += x['seconds']
     return dict(logical=len(totals), physical=len(seen), requests=totals)
 
 
-def reserve(root, limits, compute=False):
+def reserve(root, limits, compute=False, *, live, close=False):
+    """live is read from an independently protected, request-bound current lease.
+
+    Each observation is already net of written blocks, used time and paid charges.
+    The observed reservation burns down until the next refresh. Do not re-round
+    at each call or add elapsed seconds again to the deadline. No credit for
+    predicted deletion, and no authority to extend the parent grant.
+    """
     now = time.time()
-    check_budget(limits['meter'], now)
-    require(now <= limits['valid_until'] and limits['observed']<=now, 'stale resource approval')
+    at = live['observed']
+    require(all(number(x) for x in (at,limits['observed'],limits['valid_until'],live['valid_until']))
+            and limits['observed']<=at<=now<min(limits['valid_until'],live['valid_until']),
+            'stale resource approval')
     v = os.statvfs(str(root))
-    check_space(limits['space'],v.f_bavail*v.f_frsize,v.f_favail)
+    free = v.f_bavail*v.f_frsize
+    space = live['space']
+    if close:
+        # A distinct accounting-only grant may document an exhausted or unknown
+        # account. It cannot create any new computational work or borrow its time.
+        require(not compute and type(space['exit']) is int and space['exit']>=2048*MiB
+                and min(free,space['quota'])>=space['exit']
+                and 0<space['inode_need']<=min(v.f_favail,space['inode_quota']), 'close reserve')
+        return
+    base,meter = limits['meter'],live['meter']
+    require(all(meter[n]<=base[n] for n in ('cap','deadline','cpu_limit','gpu_limit'))
+            and all(meter[n]>=base[n] for n in ('billed','gpu_used','cpu_used','exit_seconds'))
+            and meter['mode']==base['mode'] and meter['price_until']>now,'meter approval')
+    check_budget(meter,at)
+    require(now-at<=meter[meter['mode']+'_left'],'renew remaining work')
+    check_space(space,free,v.f_favail)
     if compute:
         for name,minimum in [('vram',8),('ram',32),('shm',12)]:
-            free,peak = limits[name]
-            require(number(free) and number(peak) and free>=max(minimum*GiB,1.2*peak), name)
-        require(limits['meter']['mode']=='gpu', 'device class')
+            available,peak = live[name]
+            require(number(available) and number(peak) and peak>0 and
+                    available>=max(minimum*GiB,1.2*peak), name)
+        require(meter['mode']=='gpu', 'device class')
+
+
+def _measurement(r,k):
+    # All bytes refer to disjoint future allocations, not total directory
+    # lengths. final_bytes and third_peak are derived totals, never addends.
+    byte_fields = ('state_bytes','model_bytes','dynamic_bytes','evidence','trajectory_bytes',
+                   'database_bytes','archive_bytes','cache_bytes','failure_bytes','staging_bytes',
+                   'handle_bytes','third_peak','final_bytes')
+    times = ('init','full','tail','save','resume','val','cold','handover','singleton_bound',
+             'reload_singleton','reload_batch','wait','archive','extra')
+    require(all(number(r.get(f)) for f in times)
+            and all(type(r.get(f)) is int and r[f]>=0 for f in byte_fields),'missing measurements')
+    optional = {'wait','extra','handle_bytes'}
+    zero = {f for f in byte_fields+times if not r[f]}
+    require(zero<=optional and set(r['zero_basis'])==zero and
+            all(isinstance(x,str) and x.strip() for x in r['zero_basis'].values()),'unmeasured zero')
+    require(r['static_ok'] is True and r['handles_checked'] is True, 'static or open handle')
+    require(r['third_peak']>=3*r['state_bytes'] and
+            r['evidence']>=64*(1227 if k.ds=='S' else 1929),'coexistence or H01')
+    require(r['final_bytes']==10*r['model_bytes']+11*r['dynamic_bytes']+r['evidence']
+            +r['trajectory_bytes']+r['database_bytes'],'retained components')
+    labels = r['allocations']
+    chargeable = set(byte_fields)-zero-{'final_bytes','third_peak'}
+    require(set(labels)==chargeable and all(isinstance(v,str) and v.strip() for v in labels.values())
+            and len(set(labels.values()))==len(labels),'duplicate allocation or missing category')
 
 
 def reassess(measured, actions):
-    """E04 and handovers. Max measured serial times, concurrent byte deltas."""
+    """Price all remaining updates and evaluation, including fixed reload rows."""
     from .design import TRIAL, FORMAL
-    require(set(measured)=={k.uid for k in TRIAL}, 'eight trials')
+    require(set(measured)=={k.uid for k in TRIAL} and set(actions)=={k.uid for k in FORMAL},
+            'eight trials and complete cursors')
     remaining = 0
     for k in TRIAL:
         r = measured[k.uid]
-        fields = ('init','full','tail','save','resume','val','cold','handover',
-                  'singleton_bound','wait','archive','evidence','state_bytes','cache_bytes',
-                  'third_peak','failure_bytes','staging_bytes','final_bytes','extra')
-        require(all(number(r[f]) for f in fields) and all(r[f]>0 for f in
-                ('full','tail','save','val','cold','singleton_bound','state_bytes','evidence')),
-                'missing measurements')
-        require(r['third_peak']>=3*r['state_bytes'] and r['evidence']>=64*
-                (1227 if k.ds=='S' else 1929), 'coexistence or H01')
-        require(r['static_ok'] is True and r['handles_checked'] is True, 'static or open handle')
+        _measurement(r,k)
         for item in (x for x in FORMAL if x.group==k.group):
             start = actions[item.uid]
             require(type(start) is int and start in range(0,10001,1000),'committed cursor')
@@ -133,25 +176,39 @@ def reassess(measured, actions):
             remaining += max(0,points-int(start==0))*r['resume']
             remaining += r['handover']+r['wait']+r['archive']+r['extra']
             remaining += (1227 if k.ds=='S' else 1929)*r['singleton_bound']+r['cold']
+            remaining += (166 if k.ds=='S' else 181)*max(r['reload_singleton'],r['reload_batch'])
     return math.ceil(remaining)
 
 
 def formal_capacity(capacity,limits):
+    """E04 full planned obligations. The parent approval must bind this capacity.
+
+    A ten-generation estimate is mandatory unless the external grant separately
+    approves rolling for these measurements. No file deletion happens here.
+    """
     from .design import FORMAL
     measured = capacity['measured']
     seconds = reassess(measured,{k.uid:0 for k in FORMAL})
     require(limits['meter']['gpu_left']>=seconds, 'slow-time reprice')
-    copies = 2 if capacity.get('rolling_authorization') else 10
-    if copies==2:
-        from .protocol import hex64
-        require(hex64(capacity['rolling_authorization']), 'storage approval')
+    copies = 10
+    if capacity.get('rolling_authorization') is not None:
+        require(capacity['rolling_authorization']==limits.get('rolling_authorization')
+                ==digest(['HP13-24-M0','two-generations',measured]), 'storage approval')
+        copies = 2
     space = limits['space']
-    require(space['resident']>=sum(3*(copies*r['state_bytes']+r['final_bytes'])
-                                   for r in measured.values()), 'full retention')
-    require(space['third']>=max(r['third_peak']-2*r['state_bytes'] for r in measured.values())
-            and space['staging']>=max(r['staging_bytes'] for r in measured.values())
-            and space['cache']>=max(r['cache_bytes'] for r in measured.values())
-            and space['failed']>=max(r['failure_bytes'] for r in measured.values()), 'peak deltas')
+    items = list(measured.values())
+    require(space['resident']>=sum(3*(copies*r['state_bytes']+r['final_bytes']) for r in items),
+            'full retention')
+    require(space['third']>=max(r['third_peak']-2*r['state_bytes'] for r in items)
+            and space['staging']>=max(r['staging_bytes'] for r in items)
+            and space['cache']>=max(r['cache_bytes'] for r in items)
+            and space['failed']>=max(r['failure_bytes'] for r in items)
+            and space['handles']>=max(r['handle_bytes'] for r in items)
+            and space['archive']>=sum(3*r['archive_bytes'] for r in items)
+            and space['exit']>=max(2048*MiB,space['archive']), 'peak deltas')
+    # Each checkpoint includes a proof and commit; each retained model a proof.
+    require(space['inode_need']>=len(FORMAL)*(2*copies+10+20+11+2),'retention inodes')
+    check_space(space,space['quota'],space['inode_quota'])
     return seconds
 
 
@@ -166,66 +223,153 @@ def closeout(attempts,billing,archive):
     require(hex64(archive['inventory']) and type(archive['allocated']) is int and
             archive['allocated']>=0 and archive['retention'] in ('all','rolling-approved') and
             type(archive['roles_exited']) is bool, 'archive evidence')
-    logical,completed,score_calls,spent = {},set(),0,{}
-    decoded,anchors = {},set()
+    from .storage import logical
     counts = reconcile(attempts)
     by_key = {k.uid:k for k in ALL}
+    completed,spent,identities,claims = set(),{},{},{}
+    layout_done,layout_spend,score_requests = set(),{},set()
+    score_calls = 0
+    selections,candidates,decoded,updates,pairs = {},{},{},{},{}
+    expected,score_expected = set(),set()
+
+    def slot(k,op,step=0,start=0,split=None):
+        return tuple(logical(dict(uid=k.uid,key=k,op=op,start=start,step=step,
+                                  split=split or RULES[op][1])))
+
+    def need(k,op,step=0,start=0,split=None):
+        x = slot(k,op,step,start,split)
+        expected.add(x)
+        if RULES[op][0]=='score':
+            names = ('original','cold','warm') if op=='anchor' else ('shared',)
+            score_expected.update(x+(name,) for name in names)
+
+    for op in ('candidate','authorize','freeze'):
+        need(FORMAL[0],op)
+    for ds in ('S','C','M'):
+        need(next(k for k in ALL if k.ds==ds),'analysis')
+    for k in ALL:
+        if k.ds!='M':
+            for split in ('train','val'):
+                need(k,'input',split=split)
+            need(k,'initial')
+            need(k,'plan')
+    for k in FORMAL:
+        for end in POINTS:
+            need(k,'formal',end,end-1000)
+            need(k,'val',end)
+            need(k,'valscore',end)
+        need(k,'select',10000)
+        for op in ('test_input','reload','test','testscore','diagnose'):
+            need(k,op)
+    for k in TRIAL:
+        for start,end in ((0,650),(640,651),(650,651)):
+            need(k,'trial',end,start)
+        for op in ('trialval','trialscore','resume_check'):
+            need(k,op,650)
+    for k in HISTORY:
+        need(k,'reuse',k.old_step)
+        if k.ds!='M':
+            need(k,'compat',2)
+            need(k,'compatval',k.old_step)
+            need(k,'anchor',k.old_step)
+
+    def choose(uid,end,weight):
+        require(type(end) is int and end in POINTS and hex64(weight)
+                and selections.setdefault(uid,(end,weight))==(end,weight),'winner fork')
+
+    history = {}
     for row in attempts:
         uid,op,request = row['uid'],row['op'],safe_id(row['request'])
         require(uid in by_key and op in RULES and type(row['attempt']) is int
-                and row['attempt']>=1 and hex64(row['package']) and hex64(row['data']), 'action')
+                and row['attempt']==history.get(request,0)+1 and hex64(row['package'])
+                and hex64(row['data']),'action')
+        history[request] = row['attempt']
         k = by_key[uid]
-        start,end = row['start'],row['step']
-        ident = (uid,op,start,end,row['package'],row['data'])
-        require(logical.setdefault(request,ident)==ident,'request drift')
-        score = RULES[op][0]=='score'
+        start,end,split = row['start'],row['step'],row['split']
+        role,required,_ = RULES[op]
+        require(type(start) is type(end) is int and 0<=start<=end<=10000 and
+                (split in ('train','val') if required=='dynamic' else split==required),'action scope')
+        if op in ('anchor','compat','compatval'):
+            require(k.group in ('S-Full','C-NN') and not start and end==(2 if op=='compat' else k.old_step),
+                    'historical point')
+        x = slot(k,op,end,start,split)
+        require(x in expected and claims.setdefault(x,request)==request,'unregistered or duplicate slot')
+        ident = (uid,op,start,end,split,row['package'],row['data'],row.get('weight'))
+        require(identities.setdefault(request,ident)==ident,'request drift')
+        if op in ('test_input','reload','test','testscore','diagnose'):
+            require(start==0,'winner start')
+            choose(uid,end,row['weight'])
+        if op in ('val','valscore'):
+            require(hex64(row['weight']) and candidates.setdefault((uid,end),row['weight'])==
+                    row['weight'],'candidate weight fork')
+        score = role=='score'
         units = row['physical_calls']
         require(type(units) is int and 0<=units<=(3 if op=='anchor' else 1),'physical count')
-        if score:
-            score_calls += units
         current = spent.setdefault(uid,dict(seconds=0,cost=0,updates=0,pairs=0,decoded=0,scores=0))
         for field in ('seconds','cost','updates','pairs','decoded'):
             require(number(row[field]) and (field in ('seconds','cost') or type(row[field]) is int),
                     'observed counts')
             current[field] += row[field]
-        current['scores'] += units if score else 0
+        if score:
+            names = ('original','cold','warm') if op=='anchor' else ('shared',)
+            launches = row['layouts']
+            require(isinstance(launches,list) and len(launches)==units,'layout count')
+            pending = [name for name in names if x+(name,) not in layout_done]
+            require([z['layout'] for z in launches]==pending[:units],'duplicate or unordered layout')
+            for i,z in enumerate(launches):
+                y = x+(z['layout'],)
+                require(number(z['seconds']) and number(z['cost']) and
+                        (z['status']=='done' or (i==units-1 and z['status'] in ('failed','pending'))),
+                        'layout status')
+                line = layout_spend.setdefault(y,dict(calls=0,seconds=0,cost=0))
+                line['seconds'] += z['seconds']
+                line['cost'] += z['cost']
+                line['calls'] += 1
+                if z['status']=='done':
+                    require(hex64(z['receipt']),'layout receipt')
+                    layout_done.add(y)
+            require(all(sum(z[n] for z in launches)<=row[n]+1e-9 for n in ('seconds','cost')),
+                    'layout exceeds attempt')
+            score_requests.add(request)
+            score_calls += units
+            current['scores'] += units
         decoded[request] = decoded.get(request,0)+row['decoded']
+        updates[request] = updates.get(request,0)+row['updates']
+        pairs[request] = pairs.get(request,0)+row['pairs']
         if row['status']!='done':
             continue
-        require(hex64(row['receipt']) and units==(3 if op=='anchor' else 1),'missing result')
-        if op=='anchor':
-            require(k.ds in ('C','S') and k.ds not in anchors,'duplicate anchor')
-            anchors.add(k.ds)
-        slot = (uid,op,start,end)
-        require(slot not in completed,'duplicate slot')
-        completed.add(slot)
+        require(hex64(row['receipt']) and x not in completed,'missing or duplicate result')
+        if score:
+            require(all(x+(n,) in layout_done for n in names),'unsettled layout')
+        if op=='select':
+            winner,step,weight = row['selection']
+            require(uid==winner,'selected key')
+            choose(uid,step,weight)
+        if op=='freeze':
+            require(set(row['items'])=={k.uid for k in FORMAL},'freeze coverage')
+            for name,item in row['items'].items():
+                choose(name,item['step'],item['weight'])
         if op in ('trial','formal'):
-            require(row['updates']==end-start and
-                    row['pairs']==cursor(k.ds,end)[2]-cursor(k.ds,start)[2], 'TRAIN counts')
+            expected_pairs = cursor(k.ds,end)[2]-cursor(k.ds,start)[2]
+            require((row['updates'],row['pairs'])==(end-start,expected_pairs) or
+                    (updates[request],pairs[request])==(end-start,expected_pairs),'TRAIN counts')
         if op=='compat':
             require(row['updates']==4 and 128<=row['pairs']<=128+2*(32+(22 if k.ds=='S' else 31)),
                     'two-route counts')
         if op in ('test','val','trialval','compatval','reload'):
             n = {'test':(1227,1929),'reload':(166,181)}.get(op,(1190,1333))[k.ds!='S']
-            require((decoded[request] if op=='test' else row['decoded'])==n, 'logical decode coverage')
-    required = set()
-    for k in FORMAL:
-        for end in POINTS:
-            required.update([(k.uid,'formal',end-1000,end),(k.uid,'val',0,end),(k.uid,'valscore',0,end)])
-        for op in ('test_input','reload','test','testscore'):
-            selected = [s for s in completed if s[:2]==(k.uid,op)]
-            require(len(selected)<=1,'duplicate winner')
-            if not selected:
-                required.add((k.uid,op,0,None))
-    for k in TRIAL:
-        required.update((k.uid,'trial',s,t) for s,t in ((0,650),(640,651),(650,651)))
-        required.update((k.uid,op,0,650) for op in ('trialval','trialscore','resume_check'))
-    for k in HISTORY:
-        required.add((k.uid,'reuse',0,k.old_step))
-        if k.ds!='M':
-            required.update([(k.uid,'compat',0,2),(k.uid,'compatval',0,k.old_step)])
-    missing = sorted(required-completed)
-    missing.extend((ds,'anchor',0,None) for ds in sorted({'S','C'}-anchors))
+            require(decoded[request]==n, 'logical decode coverage')
+        completed.add(x)
+    for uid,(end,weight) in selections.items():
+        require(candidates.get((uid,end),weight)==weight,'selected candidate fork')
+    design = estimate(generations=2 if archive['retention']=='rolling-approved' else 10)
+    expected_requests = {x[:-1] for x in score_expected}
+    require(len(expected_requests)==design['score_requests'] and len(score_expected)==design['scores'],
+            'scoring design')
+    missing = sorted(expected-completed)
     return dict(counts=counts,per_key=spent,observed_score_calls=score_calls,attempts=digest(attempts),
-                missing=missing,design=estimate(generations=2 if archive['retention']=='rolling-approved' else 10),
-                billing=billing,archive=archive,open_bill=billing['mode']!='stopped' or billing['unsettled']>0)
+                observed_score_requests=len(score_requests),completed_score_items=len(layout_done),
+                missing_layouts=sorted(score_expected-layout_done),
+                layouts=[dict(slot=x,**v) for x,v in sorted(layout_spend.items())],
+                missing=missing,design=design,billing=billing,archive=archive,
+                open_bill=billing['mode']!='stopped' or billing['unsettled']>0)

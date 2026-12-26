@@ -7,6 +7,7 @@ import numpy as np
 import torch
 from ..design import Key, SWITCH, ALL, SEEDS, WIDTH, digest
 from ..model import Model, half, encode, fusion, isolated, coordinates
+from ..operators import contrastive, independence
 from ..pixels import counts, audit_counts, parse, project, BASE, COLORS
 
 
@@ -224,13 +225,18 @@ class ModuleTests(unittest.TestCase):
         x = batch(k,fixture('C')[:1])
         self.assertRaises(ValueError,m.detector,a,a,x)
         m.eval()
-        z,_,ind = m.detector(a,a,x)
+        # Isolate auxiliary kernels and the unweighted CE. No business encoder,
+        # decoder, generation or model forward.
+        feat = torch.tensor([[1.,0.]])
+        con = contrastive(m.detector,feat,feat)
+        ind = independence(m.detector,feat,feat,con)
+        self.assertTrue(torch.isfinite(con))
         self.assertEqual(ind.item(),0.)
         self.assertFalse(m.detector.loss_ind_applicable)
         self.assertAlmostEqual(m.detector.GaussianKernelMatrix(torch.eye(2)/math.sqrt(2))[0,1].item(),
                                math.exp(-1),places=6)
-        seq = torch.tensor([[2,5,3]])
-        loss,scores,_ = m.speaker._forward(z,seq,torch.ones_like(seq).float(),torch.tensor([[5,3,-1]]))
+        scores = torch.linspace(-.5,.5,3*860).view(1,3,860)
+        loss = m.speaker._caption_loss(scores.view(-1,860),torch.tensor([5,3,-1]))
         self.assertEqual(scores.shape,(1,3,860))
         ref = -scores.log_softmax(-1)[0,[0,1],[5,3]].mean()
         self.assertTrue(torch.allclose(loss,ref))

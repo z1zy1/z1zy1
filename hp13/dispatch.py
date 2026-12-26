@@ -2,32 +2,33 @@
 import argparse
 import json
 import sys
+import subprocess
 from .design import (FORMAL, HISTORY,
                      digest, manifest, require, sha)
 from .protocol import Run, WEIGHT, boundary, signoff, hex64
-from .storage import attempt, record
+from . import lineage, storage
 
 # Exact top-level schemas prevent an accidental full-dataset or mixed role view.
 SCHEMA = {
     'initial':'historical_initial',
     'input':'metadata ids rows',
     'test_input':'metadata ids rows',
-    'plan':'train tokens inventory positive',
-    'compat':'binding proof segment assets inventory historical_initial old_source first_nonempty',
-    'formal':'binding proof segment assets inventory historical_initial',
-    'trial':'binding proof segment assets inventory historical_initial',
-    'reuse':'identity selected',
+    'plan':'train tokens inventory positive registration',
+    'compat':'binding proof schedule contract assets inventory historical_initial old_source first_nonempty actions',
+    'formal':'binding proof schedule contract assets inventory historical_initial',
+    'trial':'binding proof schedule contract assets inventory historical_initial',
+    'reuse':'identity selected archive',
     'candidate':'history',
     'authorize':'history trials capacity',
-    'resume_check':'main from650 from640',
-    'anchor':'payload deps historical',
-    'trialscore':'payload deps',
-    'valscore':'payload deps',
-    'testscore':'payload deps',
+    'resume_check':'main from650 from640 raw generation model',
+    'anchor':'payload deps historical anchor_identity',
+    'trialscore':'payload deps audit e02',
+    'valscore':'payload deps audit e02',
+    'testscore':'payload deps audit e02',
     'select':'ledger artifacts',
     'freeze':'winners reloads histories',
     'diagnose':'entries words',
-    'analysis':'rows sensitivity parents cases diagnostics',
+    'analysis':'rows sensitivity parents cases diagnostics sources',
     'close':'attempts billing archive',
 }
 
@@ -39,11 +40,13 @@ def payload(run):
     p = json.loads(raw)
     op = r['op']
     if op in WEIGHT:
-        names = {'rows','words','proof','binding'}
+        names = {'rows','words','proof','binding','audit'}
         if op=='compatval':
-            names.update(('serializer','original'))
+            names.update(('serializer','original','contract','origin','identity'))
+        if op in ('val','trialval'):
+            names.add('segment')
         if op=='reload':
-            names.add('targets')
+            names.update(('targets','generation','winner'))
     else:
         names = set(SCHEMA[op].split())
         if op=='initial' and k.ds=='C':
@@ -51,19 +54,34 @@ def payload(run):
         if op=='plan':
             names.update(('trajectory','anchors') if k.ds=='S' else ('n05',))
         if op=='reuse':
-            names.update(('history',) if k.ds=='M' else ('plan','compat','validation'))
+            names.update(('history',) if k.ds=='M' else ('plan','compat','validation','contract'))
+        if op in ('trialscore','valscore'):
+            names.add('generation')
+        if op=='formal' and (r['start'] or k!=FORMAL[0]):
+            names.add('previous')
+        if op=='trial':
+            from .design import TRIAL
+            if r['start']:
+                names.add('main')
+            elif k!=TRIAL[0]:
+                names.add('previous')
         if op in ('formal','trial'):
             if r['start']:
                 names.add('restore')
             if r['attempt']>1:
                 names.add('committed_prefix')
     require(set(p)==names,'role fields')
+    e = r['evidence']
+    if 'contract' in p:
+        lineage.authorized_plan(k,p['contract'],e)
     if op in ('initial','compat','trial','formal','plan','reuse') and k.ds=='C':
         from .sampling import verified_n05
         report = p['n05'] if op in ('plan','initial') else p['plan' if op=='reuse' else 'proof']['n05']
         verified_n05(report,k.seed)
         require(digest(report)==r['evidence']['N05'],'N05')
     if op in ('formal','trial'):
+        require(p['contract']==r['common'][lineage.slot(k)],'D04 common plan')
+        lineage.predecessor(k,r,p)
         if r['start']:
             require(p['restore']['proof']==r['evidence']['restore'],'wrong predecessor')
         base = digest({k:v for k,v in p.items() if k!='committed_prefix'})
@@ -77,9 +95,20 @@ def payload(run):
         require(digest(p['rows'])==r['data'],'unapproved input manifest')
     if op=='test_input':
         require(digest(p['ids'])==r['ids'],'audit ID order')
+    if 'audit' in p:
+        lineage.verify_ticket(k,r,p['audit'])
     if op=='test':
-        require(digest([k.uid,r['ids'],r['data'],r['evidence']['G02'],'B04'])==
-                r['evidence']['B04.test'],'input approval')
+        require(digest(p['binding'])==r['frozen']['items'][k.uid]['binding'],'TEST trained model')
+    if op in ('val','trialval'):
+        lineage.training_link(k,r,p)
+    if op=='compatval':
+        historical_link(k,r,p)
+    if op=='reload':
+        from .evaluation import reload_link
+        reload_link(k,r,p)
+    if op=='select':
+        require(digest(p['ledger'])==e['ledger'] and digest(p['artifacts'])==e['originals'] and
+                e['ledger']!=e['originals'],'selection sources')
     if op=='diagnose':
         require(digest(p['words'])==r['frozen']['items'][k.uid]['vocab'],'event vocabulary')
     if op in WEIGHT:
@@ -92,14 +121,18 @@ def payload(run):
         from .jobs import verify_assets
         verify_assets(k,p['assets'],p['inventory'],r['data'])
         from .sampling import validate_plan
-        require(validate_plan(k,p['proof'])==r['evidence']['C05.offline'],'C05')
+        require(validate_plan(k,p['proof'])==e['C05.offline'] and
+                p['contract']['plan']==p['proof']['plan'] and
+                p['contract']['inventory']==r['data'],'C05')
     if op=='reuse' and k.ds!='M':
         from .sampling import validate_plan
         e = r['evidence']
         require(validate_plan(k,p['plan'])==e['C05.offline'] and digest(p['compat'])==e['two_routes']
                 and digest(p['validation'])==e['compatval'],'historical receipt drift')
     if op=='compat':
-        from .jobs import supplement_steps
+        from .jobs import supplement_steps, actions
+        require(digest(p['actions'])==e['actions'] and p['actions']==actions(k,p['proof'],r['supplements']),
+                'route and batch permission')
         first = p['first_nonempty']
         require(digest([p['proof']['stream'],first])==r['evidence']['coverage'] and
                 r['supplements']==supplement_steps(k.ds,first) and
@@ -114,23 +147,51 @@ def payload(run):
                 digest(data['reference'])==r['reference'] and digest(p['deps'])==r['environment'],
                 'sealed scoring inputs')
         validate(data)
-        if op=='anchor':
+        if op!='anchor':
+            from .scoring import approved
+            approved(k.ds,p['deps'],p['e02'],e['E02'])
+            if op!='testscore':
+                lineage.score_link(k,r,p['generation'])
+        else:
+            from .scoring import historical
+            historical(k.ds,p['historical'])
+            from .reuse import identity_check
+            identity_check(k,p['anchor_identity'])
+            require(p['historical']['source']==p['anchor_identity']['val_score'],'old VAL score origin')
             require(p['historical']['inputs']==digest(data) and
                     r['old_val']==digest(p['historical']),'original VAL text')
     return p
+
+
+def historical_link(k,r,p):
+    from .reuse import val_origin
+    i = p['identity']
+    ids = [row['id'] for row in p['rows']]
+    require(digest(ids)==r['ids'] and digest([ids[i:i+64] for i in range(0,len(ids),64)])==
+            p['original']['bounds'],'historical VAL projection')
+    origin = val_origin(k,i,p['original'],p['contract'],p['binding'],p['serializer'],r['ids'])
+    require(origin==p['origin'] and digest(origin)==r['evidence']['original'] and
+            origin['step']==r['step'] and i['weight']==r['weight'] and i['vocab']==r['vocab']
+            and digest(r['configuration'])==i['config'] and r['environment']==i['backend'],
+            'historical VAL authority')
 
 
 def input_check(run,p):
     from .inputs import audit_files, phase_digest
     from .pixels import audit_split
     key,split = run.key,run.req['split']
-    receipt = audit_files(key,split,run.view,p['metadata'],p['ids'])
+    receipt = audit_files(key,split,run.view,p['metadata'],p['ids'],proof=run.req['evidence']['projection'])
     require(phase_digest(p['rows'])==receipt['phases'],'source phases')
-    pixels = audit_split(key,run.view,split,p['rows'],p['ids'],run.req['data'])
+    pixels = audit_split(key,run.view,split,p['rows'],p['ids'],run.req['data'],expected=receipt['support'])
     result = dict(files=receipt,pixels=pixels)
-    if split=='test':
-        result['approval'] = digest([key.uid,receipt['ordered'],pixels['identity'],
-                                     run.req['evidence']['G02'],'B04'])
+    if split in ('val','test'):
+        r = run.req
+        if split=='test':
+            item = r['frozen']['items'][key.uid]
+            require(item['vocab']==receipt['generation_vocab'] and
+                    item['ids']==receipt['ordered'],'audit vs frozen')
+        result['approval'] = lineage.ticket(key,split,receipt,r['data'],r['evidence'].get('G02')
+                                            if split=='test' else None)
     return result
 
 
@@ -142,27 +203,39 @@ def score(run,p):
                    request=req['request'],attempt=req['attempt'])
     receipts = []
     anchor = req['op']=='anchor'
+    if not anchor:
+        binding['e02'] = p['e02']
+        if 'generation' in p:
+            binding['generation'] = digest(p['generation'])
     for layout in (('original','cold','warm') if anchor else ('shared',)):
         run.guard()
+        if layout in run.recovered:
+            receipts.append(run.recovered[layout])
+            continue
+        storage.score_intent(run,layout)
         work = run.work/layout
         work.mkdir()
         if layout=='warm':
-            binding['cold'] = dict(cache=str(run.work/'cold'/'cache'),sha256=receipts[-1]['cache_output'],
+            binding['cold'] = dict(cache=str(run.layout_paths['cold']/'cache'),sha256=receipts[-1]['cache_output'],
                                    request=req['request'],inputs=binding['inputs'])
-        receipt = scoring.score(work,p['deps'],data,dict(binding,layout=layout),run=run)
-        record(run.work/(layout+'.json'),receipt,run.guard)
+        try:
+            receipt = scoring.score(work,p['deps'],data,dict(binding,layout=layout),run=run)
+        except subprocess.CalledProcessError as exc:
+            storage.score_failed(run,layout,exc)
+            raise
+        if not anchor:
+            summary = None
+            if 'generation' in p:
+                summary = lineage.score_summary(run.key,p['generation'],receipt)
+            receipt = dict(raw=receipt,summary=summary)
+            if req['op']=='valscore':
+                receipt['completion'] = lineage.completion(summary)
+        storage.finish_score(run,layout,receipt)
         receipts.append(receipt)
     if anchor:
-        return dict(proof=scoring.compatibility(p['historical'],*receipts),physical=3)
-    if req['op']!='valscore':
-        return receipts[0]
-    result = receipts[0]
-    candidate = {n:req[n] for n in ('uid','step','weight','ids','initial','plan','environment',
-                                     'data','prediction','reference')}
-    candidate.update(metrics=result['metrics'],vector=digest(result['cider']),
-                     scoring=digest(result),split='val')
-    candidate['receipt'] = digest(candidate)
-    return candidate
+        return dict(proof=scoring.compatibility(p['historical'],*receipts),physical=3-len(run.recovered),
+                    inherited=sorted(run.recovered),logical=3)
+    return receipts[0]
 
 
 def decisions(history):
@@ -176,6 +249,12 @@ def decisions(history):
     return {uid:d['decision'] for uid,d in history.items()}
 
 
+def history_match(r,items):
+    historical = decisions(items)
+    require(historical==r['history'] and lineage.common_map(items)==r['common'],'signed history drift')
+    return historical
+
+
 def review(run,p):
     r,op = run.req,run.req['op']
     evidence = r['evidence']
@@ -183,16 +262,23 @@ def review(run,p):
         historical = decisions(p['history'])
         for ds,g in [('S','D01'),('C','D02'),('M','D03')]:
             require(digest({k.uid:historical[k.uid] for k in HISTORY if k.ds==ds})==evidence[g],g)
-        return signoff(op,historical)
+        return signoff(op,historical,common=lineage.common_map(p['history']))
     if op=='authorize':
         from .resources import formal_capacity
+        require(p['capacity']['trial_index']=={uid:digest(v) for uid,v in p['trials'].items()}
+                and digest(p['capacity']['trial_index'])==evidence['resume_index'],
+                'E04 technical source')
         formal_capacity(p['capacity'],r['limits'])
         trials = p['trials']
         require(evidence['E03']==digest(trials) and evidence['E04']==digest(p['capacity']),'technical gate')
-        return signoff(op,decisions(p['history']),evidence['D04.candidate'],trials,evidence['E04'])
+        historical = history_match(r,p['history'])
+        require(digest(trials)==evidence['E03'] and
+                all(v['package']==r['package'] and v['batch']==r['batch'] for v in trials.values()),
+                'E03 batch')
+        return signoff(op,historical,evidence['D04.candidate'],trials,evidence['E04'],common=r['common'])
     if op=='freeze':
         from .evaluation import freeze
-        decisions(p['histories'])
+        history_match(r,p['histories'])
         require(digest(p['winners'])==evidence['G01'] and digest(p['reloads'])==evidence['reload'],
                 'batch coverage')
         scope = dict(scope=r['scope'],data=r['data'],environment=r['environment'],package=r['package'],
@@ -200,23 +286,41 @@ def review(run,p):
         require(set(scope['requests'])=={k.uid for k in FORMAL} and
                 len(set(scope['requests'].values()))==len(FORMAL),'unique requests')
         proof = freeze(p['winners'],p['reloads'],p['histories'],digest(scope))
-        items = {}
+        items,scorers = {},{}
         for k in FORMAL:
             row = p['winners'][k.uid]
             item = r['deployment'][k.uid]
             require(set(item)=={'ids','vocab','environment','data'} and all(map(hex64,item.values())),
                     'deployment identity')
+            g = row['generation']
+            require(g['vocab']==item['vocab'] and g['package']==r['package'] and
+                    g['batch']==r['batch'] and g['contract']==digest(r['common'][lineage.slot(k)])
+                    and scorers.setdefault(k.ds,row['e02'])==row['e02'] and
+                    all(d['e02']==row['e02'] for uid,d in r['trials'].items()
+                        if uid.startswith('U1-'+k.ds+'-')),'deployment drift')
             items[k.uid] = dict(item,request=r['requests'][k.uid],package=r['package'],
-                                weight=row['weight'],step=row['step'])
-        frozen = dict(items=items,proof=proof,scope=r['scope'])
+                                weight=row['weight'],step=row['step'],binding=g['binding'],
+                                val_prediction=row['prediction'],val_vector=row['vector'],
+                                val_scoring=row['scoring'])
+        frozen = dict(items=items,proof=proof,scope=r['scope'],history=r['history'],scorers=scorers)
         return dict(lock=digest(frozen),frozen=frozen)
     require(op=='close','unknown review')
     from .resources import closeout
     return closeout(p['attempts'],p['billing'],p['archive'])
 
 
-def audit_events(run,p):
+def diagnose_one(item,words):
     from .evaluation import audit_event
+    try:
+        require(item.get('missing') is (item.get('event') is None),'event missing marker')
+        info = audit_event(item['buffer'],item['text'],words,item.get('event'))
+        require(info['slots']==item['length'],'return length')
+        return info
+    except (ValueError,TypeError,IndexError,KeyError):
+        return dict(unverified=True)
+
+
+def audit_events(run,p):
     from .design import SIZES
     items = p['entries']
     seal = run.req['seal']
@@ -230,12 +334,7 @@ def audit_events(run,p):
     for i,item in enumerate(items):
         require(item['index']==i and item['binding']==seal['binding'] and item['parent']==prev,'event prefix')
         prev = digest(item)
-        try:
-            info = audit_event(item['buffer'],item['text'],words,item.get('event'))
-            require(info['slots']==item['length'],'return length')
-        except (ValueError,TypeError,IndexError,KeyError):
-            info = dict(unverified=True)
-        result.append(info)
+        result.append(diagnose_one(item,words))
     require(prev==seal['head'],'event seal')
     return result
 
@@ -257,33 +356,38 @@ def handle(run,p):
         return audit_events(run,p)
     if op=='reuse':
         from .reuse import adjudicate
-        return adjudicate(key,p)
+        return adjudicate(key,p,run.req['evidence']['archive'])
     if op=='resume_check':
-        from .training import compare_trial
-        traces = [{int(i):v for i,v in p[n].items()} for n in ('main','from650','from640')]
-        return dict(uid=key.uid,proof=compare_trial(*traces))
+        return lineage.technical(key,run.req,p)
     if op=='select':
         from .evaluation import select
         winner = select(key,p['ledger'],p['artifacts'])
+        g = winner['generation']
+        require(g['package']==run.req['package'] and g['batch']==run.req['batch'] and
+                g['contract']==digest(run.req['common'][lineage.slot(key)]),'selected provenance')
         return winner
     if op=='analysis':
         from . import analysis
-        return dict(comparisons=analysis.comparisons(key.ds,p['rows']),
-                    cases=analysis.cases(key.ds,**p['cases']),
-                    sensitivity=[analysis.sensitivity(key.ds,**s) for s in p['sensitivity']],
-                    parents=[analysis.parent_analysis(**s) for s in p['parents']] if key.ds=='S' else None,
-                    diagnostics=[analysis.diagnose(key.ds,set(a),set(b),rho) for a,b,rho in p['diagnostics']])
+        return analysis.report(key.ds,p,run.req['evidence'])
     raise ValueError('no handler')
+
+
+def open_request(grant):
+    require(grant and not sys.flags.optimize,'missing approval')
+    return Run(grant)
 
 
 def execute(grant):
     """Verify before acquiring an attempt. There is no automatic retry."""
-    require(grant and not sys.flags.optimize,'missing approval')
-    run = Run(grant)
-    data = payload(run)
-    with attempt(run):
+    run = open_request(grant)
+    with storage.attempt(run):
+        if run.adopted is not None:
+            return storage.finish(run,run.adopted)
+        run.guard()
+        data = payload(run)
+        storage.check_prefix(run,data)
         obj = handle(run,data)
-        return record(run.work/'result.json',obj,run.guard)
+        return storage.finish(run,obj)
 
 
 def main():

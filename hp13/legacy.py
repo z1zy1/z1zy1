@@ -1,13 +1,56 @@
 """Private TRAIN-only compatibility computation. No legacy runner or file access."""
 from types import MethodType
+from contextlib import contextmanager
 import torch
 from torch import nn
 import torch.nn.functional as F
 from models.CARD import CARD, SemanticCrossAttentionFusion, partial_detach_feature
 from models.transformer_decoder import DynamicSpeaker
 from .design import require
-from .model import config, isolated
+from .model import config, isolated, construction_streams, construction_receipt
 from .protocol import Permit
+
+
+@contextmanager
+def observe_attention(attention, log):
+    """Torch 1.8 pre-hooks cannot observe keyword arguments. Forward them intact."""
+    original = attention.forward
+    local = 'forward' in vars(attention)
+    def call(*args,**kwargs):
+        require('pad' not in log and len(args)>=3 and args[1] is args[2]
+                and 'key_padding_mask' in kwargs, 'old attention arguments')
+        log['memory'] = args[1].detach().transpose(0,1).contiguous()
+        log['pad'] = kwargs['key_padding_mask'].detach().clone()
+        return original(*args,**kwargs)
+    attention.forward = call
+    try:
+        yield
+    finally:
+        if local:
+            attention.forward = original
+        else:
+            del attention.forward
+
+
+@contextmanager
+def observe_masks(fusion, log):
+    """Capture both masks at the original context boundary without replacing the math."""
+    original = fusion._sparse_semantic_context
+    local = '_sparse_semantic_context' in vars(fusion)
+    def call(*args,**kwargs):
+        require('changed' not in log and len(args)>=3 and 'local_valid_mask' in kwargs,
+                'old semantic arguments')
+        log['changed'] = args[2].detach().clone()
+        log['valid'] = kwargs['local_valid_mask'].detach().clone()
+        return original(*args,**kwargs)
+    fusion._sparse_semantic_context = call
+    try:
+        yield
+    finally:
+        if local:
+            fusion._sparse_semantic_context = original
+        else:
+            del fusion._sparse_semantic_context
 
 
 class LegacyDetector(CARD):
@@ -20,36 +63,39 @@ class LegacyDetector(CARD):
         log = {}
         def query(_,args):
             log['Q'] = args[0].detach()
-        def memory(_,args):
-            log['memory'] = args[1].detach().transpose(0,1).contiguous()
+        def lookup(_,args):
+            if args[0].ndim==3:
+                name = 'pre' if 'pre' not in log else 'post'
+                require(name not in log, 'extra old lookup')
+                log[name] = args[0].detach().flatten(1)
         def gate(_,args):
             log['summary'] = args[0][:,512:1024].detach().contiguous()
         def projected(_,args,y):
             if y.ndim==3:
                 log['T'] = y.detach()
-        hooks = [f.register_forward_pre_hook(query),f.attention.register_forward_pre_hook(memory),
+        hooks = [f.register_forward_pre_hook(query),f.class_embedding.register_forward_pre_hook(lookup),
                  f.reliability_gate.register_forward_pre_hook(gate),
                  f.diff_projection.register_forward_hook(projected)]
         try:
-            if self.key.ds == 'C':
-                z,con,ind = super().forward(before,after,semantic_diff=slots*6)[:3]
-                self.loss_ind_applicable = True
-            else:
-                z,con,ind = s_forward(self,before,after,slots//7,slots%7,slots%7,
-                                      None,semantic['coarse'],None,semantic['fine'])
+            with observe_attention(f.attention,log), observe_masks(f,log):
+                if self.key.ds == 'C':
+                    z,con,ind = super().forward(before,after,semantic_diff=slots*6)[:3]
+                    self.loss_ind_applicable = True
+                else:
+                    z,con,ind = s_forward(self,before,after,slots//7,slots%7,slots%7,
+                                          None,semantic['coarse'],None,semantic['fine'])
         finally:
             for hook in hooks:
                 hook.remove()
-        near = F.interpolate(slots[:,None].float(),size=14,mode='nearest').long().view(len(slots),196)
-        valid = near>=0
-        log.update(near=near,valid=valid,changed=near>0,
-                   pad=torch.zeros(len(slots),198,dtype=torch.bool,device=z.device),
+        # Full-valid inputs only. Derive native codes from actual lookups.
+        near = 7*log['pre']+log['post'] if self.key.ds=='S' else log['post']//6
+        log.update(near=near,
                    rho=f.last_change_coverage,gate=f.last_reliability_gate,Z=z.detach())
         if self.key.ds=='S':
-            log.update(pre=near//7,post=near%7,B=f.lsce_area,R=f.lsce_delta,
+            log.update(B=f.lsce_area,R=f.lsce_delta,D=f.grid_diagnostics['changed_pixels'][:,None],
                        X=f.lsce_encoder.observed,position=f.observed_position)
         else:
-            log.update(pre=torch.zeros_like(near),post=near*6,position=torch.zeros_like(z))
+            log.update(position=torch.zeros_like(z),D=log['changed'].sum(1,keepdim=True))
         self.probe = log
         return z,con,ind
 
@@ -61,6 +107,7 @@ class Reference(nn.Module):
         require(type(lease) is Permit and lease.key==key and lease.purpose=='compat'
                 and lease.route=='old' and key.group in ('S-Full','C-NN'), 'legacy access')
         self.key = key
+        before = construction_streams()
         seed = key.seed
         with isolated(seed+1001):
             public = CARD(config(key,public=True)).state_dict()
@@ -97,6 +144,7 @@ class Reference(nn.Module):
                         nn.init.xavier_uniform_(block.conv.weight)
                 nn.init.zeros_(enc.out.weight)
             f.lsce_encoder = enc
+        self.construction_rng = construction_receipt(before)
 
 
 def mapping(w):

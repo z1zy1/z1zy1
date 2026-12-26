@@ -89,7 +89,7 @@ def factor(index):
 def interval(key, purpose, start, end):
     require(type(start) is type(end) is int, 'interval type')
     if purpose == 'trial':
-        require(key in TRIAL and (start,end) in ((0,650),(640,651),(650,651)), 'trial interval')
+        require(key in TRIAL and (start,end) in ((0,650),(640,651),(650,651),(640,650)), 'trial interval')
     elif purpose == 'formal':
         require(key in FORMAL and 0 <= start < end <= 10000
                 and start % 1000 == 0 and end-start == 1000, 'formal interval')
@@ -308,6 +308,82 @@ def validate_state(key, purpose, state, binding, mode, parent, names):
         require(events=={}, 'branch state on base arm')
 
 
+def connected_backward(loss, named, unused):
+    """Prove participation in this graph, including true zero derivatives.
+
+    Torch 1.8 zero_grad() keeps allocated zero tensors. Keep the historical
+    clearing policy and observe the leaf callbacks strictly for this backward.
+    """
+    hits,handles = set(),[]
+    try:
+        for name,p in named.items():
+            handles.append(p.register_hook(lambda grad,k=name: hits.add(k)))
+        loss.backward()
+    finally:
+        for handle in handles:
+            handle.remove()
+    required = set(named)-set(unused)
+    require(hits == required, 'current graph mismatch '+str(sorted(hits ^ required)))
+    grads = {k:p.grad for k,p in named.items()}
+    require({k for k,g in grads.items() if g is not None}==required, 'loss connectivity')
+    finite(grads.values())
+    return grads
+
+
+@torch.no_grad()
+def check_objective(word,target,ce,con,ind,total):
+    """S15 core 84-85 / C train_card_spot 1295,1443. Observe without a second forward."""
+    require(word.shape[:-1]==target.shape and target.dtype==torch.long, 'teacher layout')
+    reference = torch.nn.functional.nll_loss(
+        word.reshape(-1,word.shape[-1]).log_softmax(1),target.reshape(-1),ignore_index=-1)
+    require(torch.equal(reference,ce), 'teacher CE')
+    require(torch.equal(reference + con*.001 + ind*.001,total), 'joint objective')
+
+
+@torch.no_grad()
+def check_projection(key,native,probe):
+    """Reference floor coordinates, independent of interpolate. Fully valid TRAIN only."""
+    axis = torch.tensor([256*i//14 for i in range(14)],device=native.device)
+    near = native.index_select(1,axis).index_select(2,axis).flatten(1)
+    require(torch.equal(near,probe['near']), 'nearest axis')
+    total = (near>0).sum(1) if key.arm=='NN' else (native>0).sum((1,2))
+    require(torch.equal(probe['D'],total[:,None]), 'change count')
+    pre = near//7 if key.ds=='S' else torch.zeros_like(near)
+    post = near%7 if key.ds=='S' else near*(6 if key.ds=='C' else 1)
+    require(torch.equal(pre,probe['pre']) and torch.equal(post,probe['post']), 'embedding indices')
+    require(torch.equal(probe['changed'],near>0) and torch.equal(probe['valid'],near>=0)
+            and probe['pad'].shape==(len(native),198) and probe['pad'].dtype==torch.bool
+            and not probe['pad'].any(), 'attention mask')
+
+
+def observation_sources(key,probe):
+    """Keep the provenance of each route beside the exactly compared values."""
+    reconstructed = {'near'}
+    if key.ds=='C':
+        # Position absent in C NN. D sums the observed change mask.
+        reconstructed.update(('position','D'))
+    return dict(old=dict(observed=sorted(set(probe)-reconstructed),derived=sorted(reconstructed)),
+                new=dict(observed=sorted(probe),derived=[]))
+
+
+@torch.no_grad()
+def adam_expected(p,grad,state,u,rate):
+    """Read-only reference to Torch 1.8 dense Adam. No mutation or optimizer calls."""
+    require((u==1 and not state) or (u==2 and state['step']==1), 'Adam reference step')
+    m = state['exp_avg'] if state else torch.zeros_like(p)
+    v = state['exp_avg_sq'] if state else torch.zeros_like(p)
+    mean = torch.add(m*.9,grad,alpha=1-.9)
+    square = torch.addcmul(v*.999,grad,grad,value=1-.999)
+    denom = square.sqrt()/math.sqrt(1-.999**u)+1.e-8
+    value = torch.addcdiv(p,mean,denom,value=-rate/(1-.9**u))
+    return parts([value,mean,square])
+
+
+def adam_observed(p,state,expected,name):
+    actual = parts([p,state['exp_avg'],state['exp_avg_sq']])
+    require(actual==expected, 'Adam numerical reference '+name)
+
+
 class Engine:
     """One bound worker instance. Never inferred from directory names."""
     def __init__(self, model, binding, backend, purpose, permit):
@@ -333,7 +409,7 @@ class Engine:
                       (('detector',model.detector),('speaker',model.speaker))
                       for name,param in mod.named_parameters()}
         require(len({id(p) for p in self.named.values()})==len(self.named)
-                and set(self.named)==set(dict(model.named_parameters())), 'optimizer aliases')
+                and list(self.named)==list(dict(model.named_parameters())), 'optimizer aliases')
         require(len(self.named)==91+8*bool(SWITCH[key.arm][3]) and
                 sum(self.named[n].numel() for n in UNUSED)==8704 and
                 all(p.is_cuda and p.dtype==torch.float32 and p.requires_grad
@@ -372,6 +448,10 @@ class Engine:
             dict(total=float(total),ce=float(ce),con=float(con),ind=float(ind))),
             temperature=[float(old),float(d.temp)], forward_step=u-1)
         if detailed:
+            check_objective(word,batch['target'],ce,con,ind,total)
+            check_projection(self.key,batch['semantic']['ids'],d.probe)
+            if self.purpose=='compat':
+                result['observations'] = observation_sources(self.key,d.probe)
             result['strata'] = strata(self.key,batch['semantic']['ids'],d.probe)
             result['inputs'] = parts(batch)
             result['forward'] = parts(dict(d.probe,word=word,mask=batch['mask'],target=batch['target']))
@@ -416,10 +496,8 @@ class Engine:
             row['scheduler_before'] = parts(self.sch.state_dict())
         total,evidence = self._compute(batch,u,detailed)
         row.update(evidence)
-        total.backward()
-        grads = {k:p.grad for k,p in self.named.items()}
-        require({k for k,g in grads.items() if g is None}==UNUSED, 'loss connectivity')
-        finite(grads.values())
+        grads = connected_backward(total,self.named,UNUSED)
+        row['connected'] = digest([k for k,g in grads.items() if g is not None])
         probe = self.model.detector.probe
         row['embedding'] = embedding_rows(self.key,batch,probe,
             grads['detector.semantic_cross_fusion.class_embedding.weight'])
@@ -428,8 +506,16 @@ class Engine:
             row['grad'] = parts(grads)
             row['backward'] = [k for k,g in grads.items() if g is not None and g.any()]
             pre_update = {k:p.detach().clone() for k,p in self.named.items()}
+        if self.purpose=='compat':
+            reference = {k:adam_expected(p,grads[k],self.opt.state.get(p,{}),u,lr(u))
+                         for k,p in self.named.items() if grads[k] is not None}
         self.opt.step()
         moments(self.opt,self.named,u)
+        if self.purpose=='compat':
+            for k,expected in reference.items():
+                p = self.named[k]
+                adam_observed(p,self.opt.state[p],expected,k)
+            row['adam_reference'] = digest(reference)
         row['branch'] = self.tracker.observe(probe,self.named,self.opt,branch,u)
         self.sch.step()
         row['next_rate'] = self._check(u)
@@ -484,6 +570,9 @@ class Engine:
 
     def segment(self, start, end, batches, on_step, on_save):
         interval(self.key,self.purpose,start,end)
+        if self.purpose=='trial' and (start,end)==(640,650):
+            require(getattr(self.permit.run,'resume_commit',None) and self.loaded and self.parent,
+                    'unapproved trial recovery')
         require(self.u==start and bool(start)==self.loaded and not self.used, 'segment continuity')
         require(self.mode==current_train_backend(), 'worker backend drift')
         # Consumption of a verified fixed plan is separate from caption sampling.
@@ -495,10 +584,12 @@ class Engine:
             batch = next(iterator)
             require(torch.equal(expected.get_state(),self.loader.get_state()), 'loader reset')
             record = self.step(batch,u)
+            # Do not retain prior labels while the next batch is being released.
+            del batch
             on_step(u,record)
             if (self.purpose=='trial' and u==650) or (self.purpose=='formal' and u==10000):
                 self.tracker.finish(self.named)
-            if (not start and self.purpose=='trial' and u in (640,650)
+            if (end==650 and self.purpose=='trial' and u in (640,650)
                     or self.purpose=='formal' and u==end):
                 state = self.snapshot(self.parent)
                 expected_hash = fingerprint(state)
